@@ -237,7 +237,10 @@
     "orchestratorLlmNotice": "Directive saved ({{status}}): {{detail}}",
     "orchestratorQuickStatus": "Summarize active hunts & top priorities",
     "orchestratorQuickIdor": "Prioritize IDOR / BOLA across authenticated API routes",
-    "orchestratorQuickAuth": "Focus auth mapper on privilege escalation & CSRF checks"
+    "orchestratorQuickAuth": "Focus auth mapper on privilege escalation & CSRF checks",
+    "orchestratorResizeHint": "Drag to resize chat height",
+    "orchestratorHeightDecrease": "Decrease chat height",
+    "orchestratorHeightIncrease": "Increase chat height"
   },
   "wizard": {
     "pageTitle": "New Engagement Wizard",
