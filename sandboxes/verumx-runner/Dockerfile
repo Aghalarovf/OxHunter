@@ -89,14 +89,15 @@ RUN chmod 0755 /usr/local/bin/subfinder /usr/local/bin/httpx /usr/local/bin/kata
 COPY verumx8-8.50.0/verumx8 /opt/verumx8
 COPY OxBurp/OxSpaSidecar.py /opt/oxburp/OxSpaSidecar.py
 
-# 5. Copy sandbox policy wrapper, executor server, and entrypoint
+# 5. Copy sandbox policy wrapper, DOM inspector, executor server, and entrypoint
 COPY sandboxes/verumx-runner/tool_wrapper.py /opt/sandbox/tool_wrapper.py
+COPY sandboxes/verumx-runner/dom_inspector.py /opt/sandbox/dom_inspector.py
 COPY sandboxes/verumx-runner/executor_server.py /opt/sandbox/executor_server.py
 COPY sandboxes/verumx-runner/entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # Normalize line endings (LF) in case image is built from Windows host
-RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /opt/sandbox/tool_wrapper.py /opt/sandbox/executor_server.py && \
-    chmod 0755 /usr/local/bin/entrypoint.sh /opt/sandbox/tool_wrapper.py /opt/sandbox/executor_server.py && \
+RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /opt/sandbox/tool_wrapper.py /opt/sandbox/dom_inspector.py /opt/sandbox/executor_server.py && \
+    chmod 0755 /usr/local/bin/entrypoint.sh /opt/sandbox/tool_wrapper.py /opt/sandbox/dom_inspector.py /opt/sandbox/executor_server.py && \
     ln -sf /opt/sandbox/tool_wrapper.py /usr/local/bin/ox-run && \
     chmod -R a+rX /opt/verumx8 /opt/oxburp /opt/ms-playwright
 

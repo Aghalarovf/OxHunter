@@ -30,6 +30,7 @@ import type {
   AuthorizedAccount,
   EgressMode,
   LlmProvider,
+  ScanDepthProfile,
   StageConfigItem,
   StageRole,
 } from "@/lib/types";
@@ -66,6 +67,7 @@ export default function NewEngagementWizardPage() {
   const [maxConcurrency, setMaxConcurrency] = useState(12);
   const [cbThreshold, setCbThreshold] = useState(5);
   const [maxParallelHunters, setMaxParallelHunters] = useState(3);
+  const [scanDepth, setScanDepth] = useState<ScanDepthProfile>("standard");
   const [egressMode, setEgressMode] = useState<EgressMode>("headless_saas");
   const [burpUpstreamUrl, setBurpUpstreamUrl] = useState("");
 
@@ -256,6 +258,7 @@ export default function NewEngagementWizardPage() {
         max_concurrency: maxConcurrency,
         circuit_breaker_threshold: cbThreshold,
         max_parallel_hunters: maxParallelHunters,
+        scan_depth: scanDepth,
         allow_local_lab: allowLocalLab,
         egress_mode: egressMode,
         burp_upstream_url: egressMode === "burp_live" ? burpUpstreamUrl.trim() : undefined,
@@ -682,6 +685,46 @@ export default function NewEngagementWizardPage() {
                         onChange={(e) => setMaxParallelHunters(Number(e.target.value))}
                         className="mt-1 w-full px-3 py-1.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-white"
                       />
+                    </div>
+                  </div>
+
+                  <div className="pt-3 border-t border-obsidian-border space-y-2">
+                    <div>
+                      <div className="text-xs font-mono text-slate-300">
+                        {t("wizard.scanDepthTitle")}
+                      </div>
+                      <div className="text-[11px] text-slate-500">
+                        {t("wizard.scanDepthDesc")}
+                      </div>
+                    </div>
+                    <div className="grid sm:grid-cols-3 gap-2">
+                      {(
+                        [
+                          ["fast", t("wizard.scanDepthFast"), t("wizard.scanDepthFastDesc")],
+                          [
+                            "standard",
+                            t("wizard.scanDepthStandard"),
+                            t("wizard.scanDepthStandardDesc"),
+                          ],
+                          ["deep", t("wizard.scanDepthDeep"), t("wizard.scanDepthDeepDesc")],
+                        ] as const
+                      ).map(([key, label, desc]) => (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => setScanDepth(key)}
+                          className={`p-2.5 rounded-lg border text-left transition-colors ${
+                            scanDepth === key
+                              ? "bg-tactical-cyan/12 border-tactical-cyan/50 text-white"
+                              : "bg-obsidian-root border-obsidian-border text-slate-400 hover:border-obsidian-borderStrong"
+                          }`}
+                        >
+                          <div className="text-xs font-semibold">{label}</div>
+                          <div className="mt-0.5 text-[10px] text-slate-400 leading-snug">
+                            {desc}
+                          </div>
+                        </button>
+                      ))}
                     </div>
                   </div>
                 </div>

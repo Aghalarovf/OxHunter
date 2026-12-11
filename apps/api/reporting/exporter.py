@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import shlex
 import zipfile
 from datetime import datetime, timezone
@@ -10,6 +11,48 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from models.entities import Engagement, Finding
+
+
+SENSITIVE_HEADER_NAMES = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+    }
+)
+
+TOKEN_REDACT_RE = re.compile(
+    r"(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|Bearer\s+[A-Za-z0-9._\-~+/]+=*)"
+)
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Mask live JWTs, Bearer tokens, and API keys in exported triage evidence."""
+    if not text:
+        return ""
+    return TOKEN_REDACT_RE.sub("[REDACTED_TOKEN]", text)
+
+
+def _redact_cookie_header(raw_cookie: str, is_set_cookie: bool = False) -> str:
+    """Preserve cookie names and security attributes (HttpOnly, Secure, SameSite) while masking secret values."""
+    parts = [p.strip() for p in raw_cookie.split(";") if p.strip()]
+    if not parts:
+        return "[REDACTED]"
+    if is_set_cookie:
+        first = parts[0]
+        c_name = first.split("=", 1)[0].strip()
+        flags = [p for p in parts[1:]]
+        return "; ".join([f"{c_name}=[REDACTED]", *flags])
+    redacted_pairs = []
+    for pair in parts:
+        c_name = pair.split("=", 1)[0].strip()
+        redacted_pairs.append(f"{c_name}=[REDACTED]")
+    return "; ".join(redacted_pairs)
 
 
 class MultiFormatExporter:
@@ -23,16 +66,26 @@ class MultiFormatExporter:
         if is_request:
             method = req_or_resp.get("method", "GET")
             url = req_or_resp.get("url", "/")
-            lines.append(f"{method} {url} HTTP/1.1")
+            lines.append(f"{method} {redact_sensitive_text(str(url))} HTTP/1.1")
         else:
             code = req_or_resp.get("status_code", 200)
             lines.append(f"HTTP/1.1 {code}")
         for k, v in (req_or_resp.get("headers") or {}).items():
-            lines.append(f"{k}: {v}")
+            k_low = str(k).lower().strip()
+            v_str = str(v)
+            if k_low == "set-cookie":
+                safe_v = _redact_cookie_header(v_str, is_set_cookie=True)
+            elif k_low == "cookie":
+                safe_v = _redact_cookie_header(v_str, is_set_cookie=False)
+            elif k_low in SENSITIVE_HEADER_NAMES:
+                safe_v = "[REDACTED]"
+            else:
+                safe_v = redact_sensitive_text(v_str)
+            lines.append(f"{k}: {safe_v}")
         body = req_or_resp.get("body") or req_or_resp.get("body_preview") or ""
         if body:
             lines.append("")
-            lines.append(str(body))
+            lines.append(redact_sensitive_text(str(body)))
         return "\n".join(lines)
 
     def render_markdown(
@@ -170,10 +223,13 @@ class MultiFormatExporter:
             # Build equivalent curl command comment
             curl_parts = ["curl", "-i", "-sS", "-X", shlex.quote(method)]
             for hk, hv in headers.items():
-                if hk.lower() == "authorization":
+                hk_low = hk.lower().strip()
+                if hk_low == "authorization":
                     hv_safe = "Bearer $ACTOR_B_TOKEN"
+                elif hk_low in SENSITIVE_HEADER_NAMES:
+                    hv_safe = "<REDACTED_SESSION_SECRET>"
                 else:
-                    hv_safe = str(hv)
+                    hv_safe = redact_sensitive_text(str(hv))
                 curl_parts.extend(["-H", shlex.quote(f"{hk}: {hv_safe}")])
             if body:
                 curl_parts.extend(["--data-raw", shlex.quote(body)])

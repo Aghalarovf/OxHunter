@@ -34,6 +34,8 @@ export type FindingVerdict = "SURVIVES" | "REJECTED" | "HYPOTHESIS" | "PENDING_R
 
 export type EgressMode = "burp_live" | "headless_saas";
 
+export type ScanDepthProfile = "fast" | "standard" | "deep";
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -367,6 +369,7 @@ export interface CreateEngagementPayload {
   max_concurrency: number;
   circuit_breaker_threshold: number;
   max_parallel_hunters: number;
+  scan_depth?: ScanDepthProfile;
   allow_local_lab: boolean;
   egress_mode: EgressMode;
   burp_upstream_url?: string;

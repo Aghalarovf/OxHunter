@@ -94,6 +94,8 @@ def probe_tools(verumx8_root: Path, oxspa_sidecar: Path) -> dict[str, bool]:
         "apt_get": shutil.which("apt-get") is not None,
         "bash": shutil.which("bash") is not None,
         "playwright": importlib.util.find_spec("playwright") is not None,
+        "dom_inspector": Path("/opt/sandbox/dom_inspector.py").is_file()
+        or (Path(__file__).resolve().parent / "dom_inspector.py").is_file(),
         "verumx8": (verumx8_root / "SKILL.md").is_file() or (verumx8_root / "scripts").is_dir(),
         "oxspa_sidecar": oxspa_sidecar.is_file(),
     }

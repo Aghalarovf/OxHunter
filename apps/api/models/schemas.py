@@ -95,6 +95,7 @@ class EngagementCreate(BaseModel):
     burp_mode: str = "headless_saas"
     burp_upstream_url: str = ""
     max_parallel_hunters: int = 3
+    scan_depth: str = "standard"
     token_budget_usd: float = 25.0
     custom_objective: str = ""
     stage_configs: List[StageConfigInput] = Field(default_factory=list)
@@ -115,6 +116,7 @@ class EngagementUpdate(BaseModel):
     burp_mode: Optional[str] = None
     burp_upstream_url: Optional[str] = None
     max_parallel_hunters: Optional[int] = None
+    scan_depth: Optional[str] = None
     token_budget_usd: Optional[float] = None
     custom_objective: Optional[str] = None
 
@@ -171,6 +173,7 @@ class IngestRequest(BaseModel):
     burp_mode: str = "headless_saas"
     burp_upstream_url: str = ""
     max_parallel_hunters: int = 3
+    scan_depth: str = "standard"
     token_budget_usd: float = 25.0
     custom_objective: str = ""
     stage_configs: List[StageConfigInput] = Field(default_factory=list)

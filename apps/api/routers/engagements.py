@@ -17,6 +17,7 @@ from integrations.oxburp_bridge import oxburp_bridge
 from integrations.safety_proxy import safety_proxy_client
 from integrations.session_bridge import session_bridge
 from integrations.verumx_sync import verumx_syncer
+from orchestrator.surface_intelligence import load_scan_depth_config, save_scan_depth_profile
 from llm.router import DEFAULT_STAGE_MATRIX
 from models.entities import (
     AuditLog,
@@ -160,6 +161,7 @@ async def create_engagement(
     )
     await db.commit()
     await db.refresh(eng)
+    save_scan_depth_profile(eng.workspace_path, getattr(payload, "scan_depth", "standard"))
 
     await safety_proxy_client.sync_policy(eng)
     return EngagementOut.model_validate(eng)
@@ -240,6 +242,7 @@ async def ingest_engagement(
     )
     await db.commit()
     await db.refresh(eng)
+    save_scan_depth_profile(eng.workspace_path, getattr(payload, "scan_depth", "standard"))
 
     proxy_sync = await safety_proxy_client.sync_policy(eng)
     return {
@@ -324,6 +327,7 @@ async def get_engagement(
             for w in waves
         ],
         "recent_events": event_bus.get_recent_events(eng.id, limit=30),
+        "scan_profile": load_scan_depth_config(eng.workspace_path),
     }
 
 
@@ -335,8 +339,13 @@ async def update_engagement(
     db: Any = Depends(get_db),
 ) -> EngagementOut:
     eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
-    for field, val in payload.model_dump(exclude_unset=True).items():
-        setattr(eng, field, val)
+    patch_data = payload.model_dump(exclude_unset=True)
+    scan_depth_val = patch_data.pop("scan_depth", None)
+    for field, val in patch_data.items():
+        if hasattr(eng, field):
+            setattr(eng, field, val)
+    if scan_depth_val:
+        save_scan_depth_profile(eng.workspace_path, str(scan_depth_val))
     await db.commit()
     await db.refresh(eng)
     await safety_proxy_client.sync_policy(eng)

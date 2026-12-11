@@ -688,6 +688,7 @@ export async function createAndStartEngagement(
     burp_mode: payload.egress_mode === "burp_live" ? "local_live_burp" : "headless_saas",
     burp_upstream_url: payload.burp_upstream_url || "",
     max_parallel_hunters: payload.max_parallel_hunters,
+    scan_depth: payload.scan_depth || "standard",
   };
 
   let engagementId = payload.existing_engagement_id;
@@ -715,6 +716,7 @@ export async function createAndStartEngagement(
         burp_mode: baseFields.burp_mode,
         burp_upstream_url: baseFields.burp_upstream_url,
         max_parallel_hunters: payload.max_parallel_hunters,
+        scan_depth: payload.scan_depth || "standard",
         stage_configs: mappedStages,
       }),
     });

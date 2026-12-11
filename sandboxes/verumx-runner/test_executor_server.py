@@ -97,6 +97,7 @@ class TestExecutorServer(unittest.TestCase):
             "apt_get",
             "bash",
             "playwright",
+            "dom_inspector",
             "verumx8",
             "oxspa_sidecar",
         }

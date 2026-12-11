@@ -39,6 +39,14 @@ from models.entities import (
     WaveJob,
 )
 from orchestrator.events import EventBus, event_bus
+from orchestrator.surface_intelligence import (
+    compare_actor_authorization,
+    compute_differential_verdict,
+    extract_http_surface_profile,
+    load_compact_surface_memory,
+    load_scan_depth_config,
+    update_surface_memory,
+)
 
 URL_EXTRACT_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
 
@@ -749,6 +757,7 @@ class TwoStepOrchestrator:
                 eng_target_url = _normalize_target_url(eng.target_url, eng_in_scope)
                 eng_accounts = list(eng.authorized_test_accounts or [])
                 eng_workspace = eng.workspace_path
+                depth_cfg = load_scan_depth_config(eng_workspace)
 
             phase_order = [
                 OrchestratorState.SCOPE_COMPILE,
@@ -812,6 +821,7 @@ class TwoStepOrchestrator:
                     workspace_path=eng_workspace,
                     tools=available_tools,
                     stage_configs=stage_configs,
+                    dom_inspect=bool(depth_cfg.get("dom_inspect", True)),
                 )
                 self._save_checkpoint(
                     eng_workspace,
@@ -883,6 +893,8 @@ class TwoStepOrchestrator:
                     tools=available_tools,
                     actor_env=actor_env,
                     step_delay=step_delay_seconds,
+                    max_slices=int(depth_cfg.get("wave_slices", 10)),
+                    max_turns=int(depth_cfg.get("wave_turns", 4)),
                 )
 
                 # 4B. Autonomous Free-Form Deep Audit (after VerumX8 skill waves complete)
@@ -898,6 +910,7 @@ class TwoStepOrchestrator:
                     tools=available_tools,
                     actor_env=actor_env,
                     step_delay=step_delay_seconds,
+                    max_turns=int(depth_cfg.get("autonomous_turns", 6)),
                 )
                 candidates.extend(freeform_candidates)
 
@@ -1015,6 +1028,7 @@ class TwoStepOrchestrator:
         workspace_path: str,
         tools: Dict[str, Any],
         stage_configs: Dict[str, StageRoutingConfig],
+        dom_inspect: bool = True,
     ) -> List[Dict[str, str]]:
         allowed_hosts: Set[str] = set()
         for entry in in_scope:
@@ -1106,6 +1120,36 @@ class TwoStepOrchestrator:
                 discovered.extend(
                     self._extract_endpoints_from_output(res.get("stdout", ""), "oxspa", allowed_hosts)
                 )
+
+            # 6. Playwright Headless DOM & XHR Surface Inspector (forms, params, cookie flags, live API routes)
+            if dom_inspect and (tools.get("dom_inspector") or tools.get("playwright")):
+                dom_res = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["python3", "/opt/sandbox/dom_inspector.py", "--url", primary_url],
+                    timeout_seconds=60,
+                )
+                try:
+                    dom_json = json.loads(str(dom_res.get("stdout", "")).strip().splitlines()[-1])
+                except Exception:
+                    dom_json = {}
+                if isinstance(dom_json, dict) and dom_json.get("ok"):
+                    update_surface_memory(workspace_path, primary_url, dom_snapshot=dom_json)
+                    for rt in dom_json.get("same_origin_routes") or []:
+                        discovered.append({"method": "GET", "path": str(rt), "source": "playwright-dom"})
+                    for xhr in dom_json.get("xhr_and_fetch") or []:
+                        if isinstance(xhr, dict) and xhr.get("url"):
+                            xp = urlparse(str(xhr["url"]))
+                            if not xp.netloc or xp.netloc.lower() in allowed_hosts:
+                                xroute = f"{xp.path or '/'}{('?' + xp.query) if xp.query else ''}"
+                                discovered.append(
+                                    {
+                                        "method": str(xhr.get("method") or "GET").upper(),
+                                        "path": xroute,
+                                        "source": "playwright-xhr",
+                                    }
+                                )
 
         # Sync real discovered surface into workspace & DB
         from integrations.verumx_sync import verumx_syncer
@@ -1204,9 +1248,9 @@ class TwoStepOrchestrator:
         return (score + 20, "input-validation")
 
     async def _collect_real_surface_slices(
-        self, engagement_id: str, workspace_path: str
+        self, engagement_id: str, workspace_path: str, max_slices: int = 10
     ) -> List[Tuple[str, str]]:
-        """Gather prioritized, disjoint (path, audit_kind) slices from real coverage, hunt-state, and TrafficEvents."""
+        """Gather prioritized, disjoint (path, audit_kind) slices from real coverage, hunt-state, surface_memory, and TrafficEvents."""
         from integrations.verumx_sync import verumx_syncer
 
         paths: List[str] = []
@@ -1225,6 +1269,11 @@ class TwoStepOrchestrator:
                 if path and path not in seen_paths:
                     seen_paths.add(path)
                     paths.append(path)
+            mem = load_compact_surface_memory(workspace_path)
+            for rt in mem.get("all_js_and_spa_routes") or []:
+                if rt and rt not in seen_paths:
+                    seen_paths.add(rt)
+                    paths.append(rt)
 
         async with db_manager.session() as db:
             events = (
@@ -1257,7 +1306,7 @@ class TwoStepOrchestrator:
             ranked.append((score, path, kind))
 
         ranked.sort(key=lambda item: item[0], reverse=True)
-        return [(path, kind) for _, path, kind in ranked[:10]]
+        return [(path, kind) for _, path, kind in ranked[: max(1, max_slices)]]
 
     async def _run_parallel_wave(
         self,
@@ -1269,8 +1318,12 @@ class TwoStepOrchestrator:
         tools: Dict[str, Any],
         actor_env: Dict[str, str],
         step_delay: float,
+        max_slices: int = 10,
+        max_turns: int = 4,
     ) -> List[Dict[str, Any]]:
-        slices = await self._collect_real_surface_slices(runtime.engagement_id, workspace_path)
+        slices = await self._collect_real_surface_slices(
+            runtime.engagement_id, workspace_path, max_slices=max_slices
+        )
         if not slices:
             await self.bus.publish(
                 runtime.engagement_id,
@@ -1329,9 +1382,10 @@ class TwoStepOrchestrator:
                     else target_path
                 )
 
-                # Multi-turn iterative security assessment loop (up to 4 bounded turns per slice)
-                max_turns = 4
+                # Multi-turn iterative security assessment loop (bounded turns per slice with Baseline Diff & Surface Memory)
                 turn_history: List[Dict[str, Any]] = []
+                baseline_profile: Optional[Dict[str, Any]] = None
+                dual_actor_diff: Optional[Dict[str, Any]] = None
                 total_tokens = 0
                 total_cost = 0.0
                 last_provider = ""
@@ -1341,6 +1395,43 @@ class TwoStepOrchestrator:
                 has_candidate = False
                 cand_obj: Optional[Dict[str, Any]] = None
                 summary = ""
+
+                # Optional deterministic 3-way Dual-Actor authorization diff when Actor A & Actor B sessions are synced
+                has_dual_actors = any(k.startswith("OXHUNTER_A_") for k in actor_env) and any(
+                    k.startswith("OXHUNTER_B_") for k in actor_env
+                )
+                if has_dual_actors and kind in ("access-control", "auth-session"):
+                    unauth_r = await self._run_sandbox_tool(
+                        runtime, engagement_slug, "wave_hunter", ["curl", "-i", "-sS", "-m", "12", full_endpoint], timeout_seconds=30
+                    )
+                    a_hdr = actor_env.get("OXHUNTER_A_BEARER")
+                    b_hdr = actor_env.get("OXHUNTER_B_BEARER")
+                    a_cmd = ["curl", "-i", "-sS", "-m", "12"]
+                    if a_hdr:
+                        a_cmd.extend(["-H", f"Authorization: Bearer {a_hdr}"])
+                    elif actor_env.get("OXHUNTER_A_COOKIE"):
+                        a_cmd.extend(["-H", f"Cookie: {actor_env['OXHUNTER_A_COOKIE']}"])
+                    a_cmd.append(full_endpoint)
+
+                    b_cmd = ["curl", "-i", "-sS", "-m", "12"]
+                    if b_hdr:
+                        b_cmd.extend(["-H", f"Authorization: Bearer {b_hdr}"])
+                    elif actor_env.get("OXHUNTER_B_COOKIE"):
+                        b_cmd.extend(["-H", f"Cookie: {actor_env['OXHUNTER_B_COOKIE']}"])
+                    b_cmd.append(full_endpoint)
+
+                    a_r = await self._run_sandbox_tool(
+                        runtime, engagement_slug, "wave_hunter", a_cmd, timeout_seconds=30, env_overrides=actor_env
+                    )
+                    b_r = await self._run_sandbox_tool(
+                        runtime, engagement_slug, "wave_hunter", b_cmd, timeout_seconds=30, env_overrides=actor_env
+                    )
+                    dual_actor_diff = compare_actor_authorization(
+                        str(unauth_r.get("stdout", "")),
+                        str(a_r.get("stdout", "")),
+                        str(b_r.get("stdout", "")),
+                        endpoint=full_endpoint,
+                    )
 
                 for turn in range(1, max_turns + 1):
                     await self._check_control(runtime, step_delay)
@@ -1376,6 +1467,9 @@ class TwoStepOrchestrator:
                                 "target_path": target_path,
                                 "audit_category": kind,
                                 "available_tools": tools,
+                                "oob_interactsh_available": bool(tools.get("interactsh_client")),
+                                "dom_inspector_script": "/opt/sandbox/dom_inspector.py",
+                                "dual_actor_diff": dual_actor_diff,
                                 "active_objective": runtime.active_objective,
                                 "prior_turns": turn_history[-3:],
                             }
@@ -1410,6 +1504,16 @@ class TwoStepOrchestrator:
                         env_overrides=actor_env,
                     )
                     last_tool_out = tool_out
+                    raw_stdout = str(tool_out.get("stdout", ""))
+                    cur_profile = extract_http_surface_profile(raw_stdout, full_endpoint)
+                    update_surface_memory(workspace_path, full_endpoint, profile=cur_profile)
+                    diff_verdict: Optional[Dict[str, Any]] = None
+                    if baseline_profile is None and cur_profile.get("status_code"):
+                        baseline_profile = cur_profile
+                    elif baseline_profile is not None and cur_profile.get("status_code"):
+                        diff_verdict = compute_differential_verdict(baseline_profile, cur_profile)
+
+                    public_prof = {k: v for k, v in cur_profile.items() if not k.startswith("_")}
                     turn_history.append(
                         {
                             "turn": turn,
@@ -1417,7 +1521,9 @@ class TwoStepOrchestrator:
                             "command": tool_argv,
                             "exit_code": tool_out.get("exit_code"),
                             "blocked": tool_out.get("blocked", False),
-                            "stdout": str(tool_out.get("stdout", ""))[:3000],
+                            "surface_profile": public_prof,
+                            "baseline_diff": diff_verdict,
+                            "stdout": raw_stdout[:2500],
                             "stderr": str(tool_out.get("stderr", ""))[:800],
                         }
                     )
@@ -1633,6 +1739,9 @@ class TwoStepOrchestrator:
                         "target_url": safe_base,
                         "in_scope": in_scope,
                         "discovered_endpoints": endpoint_sample,
+                        "surface_memory": load_compact_surface_memory(workspace_path),
+                        "dom_inspector_script": "/opt/sandbox/dom_inspector.py",
+                        "oob_interactsh_available": bool(tools.get("interactsh_client")),
                         "prior_candidate_count": len(prior_candidates) + len(new_candidates),
                         "available_tools": tools,
                         "active_objective": runtime.active_objective,
@@ -1857,11 +1966,13 @@ class TwoStepOrchestrator:
         for item in replayed:
             await self._check_control(runtime, 0.0)
             cand = item["candidate"]
+            replay_prof = extract_http_surface_profile(item.get("replay_stdout", ""), item["endpoint"])
             critic_res = await self._invoke_stage_llm(
                 runtime,
                 "critic",
                 (
                     "Independent Critic Gate. Audit claim strictly from real hunt + replay observations. "
+                    "Reject any claim caused by a WAF block page, Soft-404 template, or missing proof. "
                     'Respond ONLY in JSON: {"verdict": "SURVIVES"|"REJECTED", "rationale": "..."}'
                 ),
                 json.dumps(
@@ -1873,6 +1984,8 @@ class TwoStepOrchestrator:
                         "hunt_output_excerpt": item.get("hunt_stdout", "")[:1500],
                         "replay_observation_id": item["replay_observation_id"],
                         "replay_output_excerpt": item.get("replay_stdout", "")[:1500],
+                        "replay_waf_detected": replay_prof.get("waf_detected", False),
+                        "replay_soft_404_detected": replay_prof.get("soft_404_detected", False),
                     }
                 ),
                 stage_configs,
