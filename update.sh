@@ -166,14 +166,41 @@ else
 fi
 
 # ------------------------------------------------------------------------------
+# Auto-create .env from .env.example on first run (never overwrites existing .env)
+# ------------------------------------------------------------------------------
+gen_random_hex32() {
+    if command -v openssl >/dev/null 2>&1; then
+        openssl rand -hex 32
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 -c "import secrets; print(secrets.token_hex(32))"
+    else
+        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n'
+    fi
+}
+
+ensure_env_file() {
+    if [[ ! -f ".env" && -f ".env.example" ]]; then
+        local jwt_secret vault_key sandbox_token
+        jwt_secret="$(gen_random_hex32)"
+        vault_key="$(gen_random_hex32)"
+        sandbox_token="$(gen_random_hex32)"
+        sed \
+            -e "s|replace-with-strong-random-jwt-secret-at-least-32-chars|${jwt_secret}|g" \
+            -e "s|replace-with-strong-32-byte-aes-gcm-master-key|${vault_key}|g" \
+            -e "s|replace-with-random-sandbox-exec-token|${sandbox_token}|g" \
+            .env.example > .env
+        chmod 600 .env
+        echo "[INFO] Created .env from .env.example with fresh random secrets. Edit .env to customize HOST_IP, ports, or DEV_ADMIN_PASSWORD."
+    fi
+}
+
+ensure_env_file
+
+# ------------------------------------------------------------------------------
 # Compare .env.example vs .env for newly introduced configuration keys
 # ------------------------------------------------------------------------------
 check_env_diff() {
-    if [[ ! -f ".env.example" ]]; then
-        return 0
-    fi
-    if [[ ! -f ".env" ]]; then
-        echo "[WARN] .env file does not exist yet. Create one with: cp .env.example .env"
+    if [[ ! -f ".env.example" || ! -f ".env" ]]; then
         return 0
     fi
 

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     OxHunter Zero-Data-Loss In-Place Updater (Windows PowerShell)
 
@@ -124,11 +124,27 @@ if (-not (Test-Path ".git")) {
 }
 
 # ------------------------------------------------------------------------------
-# Compare .env.example vs .env for newly added keys
+# Auto-create .env from .env.example on first run (never overwrites existing .env)
 # ------------------------------------------------------------------------------
+function New-RandomHex32 {
+    $bytes = New-Object byte[] 32
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace "-", "").ToLowerInvariant()
+}
+
 if (Test-Path ".env.example") {
     if (-not (Test-Path ".env")) {
-        Write-Warning ".env file does not exist yet. Create one with: Copy-Item .env.example .env"
+        $envContent = [System.IO.File]::ReadAllText((Resolve-Path ".env.example").Path)
+        $envContent = $envContent.Replace("replace-with-strong-random-jwt-secret-at-least-32-chars", (New-RandomHex32))
+        $envContent = $envContent.Replace("replace-with-strong-32-byte-aes-gcm-master-key", (New-RandomHex32))
+        $envContent = $envContent.Replace("replace-with-random-sandbox-exec-token", (New-RandomHex32))
+        [System.IO.File]::WriteAllText((Join-Path $ScriptDir ".env"), $envContent, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "[INFO] Created .env from .env.example with fresh random secrets. Edit .env to customize HOST_IP, ports, or DEV_ADMIN_PASSWORD." -ForegroundColor Green
     } else {
         $EnvKeys = @{}
         foreach ($line in Get-Content ".env") {
