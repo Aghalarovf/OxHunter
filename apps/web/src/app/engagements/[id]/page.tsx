@@ -2,6 +2,7 @@
 
 import React, { use, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Activity,
   AlertOctagon,
@@ -19,6 +20,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
@@ -33,10 +35,12 @@ import {
   ApiError,
   controlEngagementAction,
   createEngagementWebSocket,
+  deleteEngagement,
   fetchEngagementBundle,
   injectLiveObjective,
   parseReasoningEvent,
   rerunEngagement,
+  setStoredActiveEngagementId,
   switchEngagementStep,
 } from "@/lib/api";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
@@ -61,6 +65,7 @@ export default function LiveMissionControlPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = use(params);
+  const router = useRouter();
   const { t, tDynamic } = useI18n();
 
   const [loading, setLoading] = useState(true);
@@ -235,6 +240,11 @@ export default function LiveMissionControlPage({
     setLastStopReason(null);
     try {
       const res = await rerunEngagement(id);
+      if (res.engagement_id && res.engagement_id !== id) {
+        setStoredActiveEngagementId(res.engagement_id);
+        router.push(`/engagements/${res.engagement_id}`);
+        return;
+      }
       setDetail((prev) =>
         prev ? { ...prev, state: res.state, latest_run_error: undefined } : prev
       );
@@ -247,6 +257,23 @@ export default function LiveMissionControlPage({
       setActionError(t("common.requestFailed", { detail: detailMsg }));
     } finally {
       setRerunning(false);
+    }
+  };
+
+  const handleDeleteCurrent = async () => {
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(t("mission.deleteEngagementConfirm"))
+    ) {
+      return;
+    }
+    setActionError(null);
+    try {
+      await deleteEngagement(id);
+      router.replace("/");
+    } catch (err) {
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail: detailMsg }));
     }
   };
 
@@ -391,6 +418,16 @@ export default function LiveMissionControlPage({
               >
                 <AlertOctagon className="h-4 w-4" />
                 <span>{t("mission.killSwitch")}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDeleteCurrent}
+                title={t("mission.deleteEngagement")}
+                aria-label={t("mission.deleteEngagement")}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-obsidian-root hover:bg-tactical-crimson/15 border border-obsidian-border text-slate-400 hover:text-tactical-crimson text-xs transition-colors"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>

@@ -17,7 +17,13 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
-import { clearAuthSession, getStoredToken, getStoredUser } from "@/lib/api";
+import {
+  clearAuthSession,
+  getStoredActiveEngagementId,
+  getStoredToken,
+  getStoredUser,
+  setStoredActiveEngagementId,
+} from "@/lib/api";
 import type { AuthUser, EngagementSummary } from "@/lib/types";
 import { BrandMark } from "./BrandMark";
 import { CommandPalette } from "./CommandPalette";
@@ -44,6 +50,7 @@ export function AppShell({
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [storedEngId, setStoredEngId] = useState<string | null>(null);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -52,8 +59,16 @@ export function AppShell({
       return;
     }
     setUser(getStoredUser());
+    setStoredEngId(getStoredActiveEngagementId());
     setAuthReady(true);
   }, [router]);
+
+  useEffect(() => {
+    if (activeEngagementId) {
+      setStoredActiveEngagementId(activeEngagementId);
+      setStoredEngId(activeEngagementId);
+    }
+  }, [activeEngagementId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -66,7 +81,11 @@ export function AppShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const primaryEngId = activeEngagementId || engagements[0]?.id;
+  const validStoredId =
+    storedEngId && (engagements.length === 0 || engagements.some((e) => e.id === storedEngId))
+      ? storedEngId
+      : undefined;
+  const primaryEngId = activeEngagementId || validStoredId || engagements[0]?.id;
 
   const navItems = [
     {

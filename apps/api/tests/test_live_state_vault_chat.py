@@ -295,3 +295,44 @@ def test_orchestrator_chat_live_sse_streaming(
     assert "event: delta" in body
     assert "event: done" in body
     assert "Streaming response chunked across live SSE events cleanly." in body or "Streaming response" in body
+
+
+def test_rerun_clones_new_session_and_delete_syncs_command_center(
+    client: TestClient, auth_headers: Dict[str, str]
+) -> None:
+    r_eng = client.post(
+        "/api/v1/engagements",
+        headers=auth_headers,
+        json={
+            "name": "Original Hunt",
+            "target_url": "https://app.example.test",
+            "in_scope": ["app.example.test"],
+        },
+    )
+    assert r_eng.status_code == 201
+    orig_id = r_eng.json()["id"]
+
+    # Re-Run must create a NEW engagement ID without overwriting original
+    r_rerun = client.post(
+        f"/api/v1/engagements/{orig_id}/rerun?auto_execute=false",
+        headers=auth_headers,
+    )
+    assert r_rerun.status_code == 200, r_rerun.text
+    rr = r_rerun.json()
+    new_id = rr["engagement_id"]
+    assert new_id != orig_id
+    assert rr["cloned_from_id"] == orig_id
+
+    # Both original and cloned Re-Run session must exist
+    r_dash = client.get("/api/v1/dashboard/summary", headers=auth_headers)
+    assert r_dash.status_code == 200
+    ids = [e["id"] for e in r_dash.json()["engagements"]]
+    assert orig_id in ids and new_id in ids
+
+    # Delete original session and verify command_center.json reflects removal
+    r_del = client.delete(f"/api/v1/engagements/{orig_id}", headers=auth_headers)
+    assert r_del.status_code == 204
+    r_dash2 = client.get("/api/v1/dashboard/summary?refresh=false", headers=auth_headers)
+    ids2 = [e["id"] for e in r_dash2.json()["engagements"]]
+    assert orig_id not in ids2
+    assert new_id in ids2

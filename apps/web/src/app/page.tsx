@@ -40,9 +40,11 @@ import { useI18n } from "@/lib/i18n";
 import {
   ApiError,
   createOrchestratorThread,
+  deleteEngagement,
   deleteOrchestratorThread,
   fetchDashboardSummary,
   fetchOrchestratorThread,
+  setStoredActiveEngagementId,
   streamOrchestratorChat,
 } from "@/lib/api";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
@@ -430,11 +432,30 @@ export default function CommandCenterPage() {
   }));
   const hasVerifiedFindings = data.severity_breakdown.some((b) => b.count > 0);
 
+  const handleDeleteEngagement = async (engId: string, engName: string) => {
+    if (
+      typeof window !== "undefined" &&
+      !window.confirm(t("dashboard.deleteEngagementConfirm", { name: engName }))
+    ) {
+      return;
+    }
+    try {
+      await deleteEngagement(engId);
+      setData((prev) => ({
+        ...prev,
+        engagements: prev.engagements.filter((item) => item.id !== engId),
+      }));
+      void loadSummary(true);
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setApiError(t("common.requestFailed", { detail }));
+    }
+  };
+
   return (
     <AppShell
       apiError={apiError}
       onRetry={loadSummary}
-      activeEngagementId={data.engagements[0]?.id}
       engagements={data.engagements}
     >
       <div className="space-y-6">
@@ -1086,6 +1107,7 @@ export default function CommandCenterPage() {
                           <div className="inline-flex items-center gap-2">
                             <Link
                               href={`/engagements/${eng.id}`}
+                              onClick={() => setStoredActiveEngagementId(eng.id)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-tactical-cyan/12 hover:bg-tactical-cyan/20 text-tactical-cyan border border-tactical-cyan/35 text-xs font-medium transition-colors"
                             >
                               <span>{t("dashboard.openMission")}</span>
@@ -1093,10 +1115,20 @@ export default function CommandCenterPage() {
                             </Link>
                             <Link
                               href={`/engagements/${eng.id}/findings`}
+                              onClick={() => setStoredActiveEngagementId(eng.id)}
                               className="inline-flex items-center px-2.5 py-1.5 rounded-md bg-obsidian-root hover:bg-obsidian-border text-slate-300 border border-obsidian-border text-xs font-medium transition-colors"
                             >
                               {t("dashboard.openFindings")}
                             </Link>
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteEngagement(eng.id, eng.name)}
+                              title={t("dashboard.deleteEngagement")}
+                              aria-label={t("dashboard.deleteEngagement")}
+                              className="inline-flex items-center p-1.5 rounded-md bg-obsidian-root hover:bg-tactical-crimson/15 text-slate-400 hover:text-tactical-crimson border border-obsidian-border transition-colors"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </div>
                         </td>
                       </tr>

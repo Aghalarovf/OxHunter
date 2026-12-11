@@ -169,6 +169,34 @@ export async function loadRuntimeConfig(): Promise<RuntimeConfig> {
 
 const TOKEN_STORAGE_KEY = "oxhunter_token";
 const USER_STORAGE_KEY = "oxhunter_user";
+const ACTIVE_ENG_STORAGE_KEY = "oxhunter_active_engagement_id";
+
+export function getStoredActiveEngagementId(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage.getItem(ACTIVE_ENG_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredActiveEngagementId(id: string): void {
+  if (typeof window === "undefined" || !id) return;
+  try {
+    window.localStorage.setItem(ACTIVE_ENG_STORAGE_KEY, id);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+export function clearStoredActiveEngagementId(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(ACTIVE_ENG_STORAGE_KEY);
+  } catch {
+    // Ignore storage removal errors
+  }
+}
 
 export function getStoredToken(): string | null {
   if (typeof window === "undefined") return null;
@@ -734,6 +762,7 @@ export async function createAndStartEngagement(
   }
 
   await apiFetch(`/engagements/${engagementId}/start`, { method: "POST" });
+  setStoredActiveEngagementId(engagementId);
   return { id: engagementId };
 }
 
@@ -1090,13 +1119,33 @@ export async function controlEngagementAction(
   await apiFetch(`/engagements/${id}/${action}`, { method: "POST" });
 }
 
+export async function deleteEngagement(id: string): Promise<void> {
+  await apiFetch(`/engagements/${encodeURIComponent(id)}`, { method: "DELETE" });
+  if (getStoredActiveEngagementId() === id) {
+    clearStoredActiveEngagementId();
+  }
+}
+
 export async function rerunEngagement(
   id: string
-): Promise<{ resumed_from: string; state: OrchestratorState }> {
-  return apiFetch<{ resumed_from: string; state: OrchestratorState }>(
-    `/engagements/${id}/rerun`,
-    { method: "POST" }
-  );
+): Promise<{
+  engagement_id: string;
+  cloned_from_id?: string;
+  name?: string;
+  resumed_from: string;
+  state: OrchestratorState;
+}> {
+  const res = await apiFetch<{
+    engagement_id: string;
+    cloned_from_id?: string;
+    name?: string;
+    resumed_from: string;
+    state: OrchestratorState;
+  }>(`/engagements/${encodeURIComponent(id)}/rerun`, { method: "POST" });
+  if (res?.engagement_id) {
+    setStoredActiveEngagementId(res.engagement_id);
+  }
+  return res;
 }
 
 export async function switchEngagementStep(id: string, step: 1 | 2): Promise<void> {

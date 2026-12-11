@@ -288,7 +288,13 @@ async def build_command_center_payload(
     include_proxy_rps: bool = True,
 ) -> Dict[str, Any]:
     engagements = list(
-        (await db.execute(select(Engagement).where(Engagement.organization_id == organization_id)))
+        (
+            await db.execute(
+                select(Engagement)
+                .where(Engagement.organization_id == organization_id)
+                .order_by(Engagement.created_at.desc())
+            )
+        )
         .scalars()
         .all()
     )

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
+import re
+import shutil
 from typing import Any, Dict, List, Optional
+import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
@@ -359,8 +363,16 @@ async def delete_engagement(
     db: Any = Depends(get_db),
 ) -> None:
     eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    # Terminate any active runtime cleanly before deleting the engagement
+    runtime = orchestrator.get_runtime(eng.id)
+    if runtime is not None and not runtime.killed:
+        try:
+            await orchestrator.kill_engagement(eng.id, current_user.organization_id, reason="Engagement deleted by operator")
+        except Exception:
+            pass
     await db.delete(eng)
     await db.commit()
+    await sync_command_center_json(db, current_user.organization_id, include_proxy_rps=False)
 
 
 # ---------- Orchestrator Lifecycle Controls ----------
@@ -396,17 +408,104 @@ async def rerun_engagement(
     current_user: User = Depends(get_current_user),
     db: Any = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Resume a FAILED/KILLED/COMPLETED engagement from its last saved phase checkpoint."""
-    eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
-    await safety_proxy_client.sync_policy(eng)
+    """Clone an engagement into a NEW session and resume from its last saved checkpoint without overwriting the original."""
+    orig = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    org_id = current_user.organization_id
+
+    base_name = re.sub(r"\s*\(Re-Run[^)]*\)\s*$", "", orig.name or "Engagement").strip() or "Engagement"
+    stamp = datetime.now(timezone.utc).strftime("%H:%M")
+    short_id = uuid.uuid4().hex[:6]
+    base_slug = re.sub(r"-rerun-[0-9a-f]{6}$", "", orig.slug or "engagement")
+    new_slug = f"{base_slug[:96]}-rerun-{short_id}"
+    new_name = f"{base_name} (Re-Run {stamp})"
+
+    new_workspace = verumx_syncer.base_dir / new_slug
+    if orig.workspace_path and Path(orig.workspace_path).is_dir():
+        try:
+            shutil.copytree(Path(orig.workspace_path), new_workspace, dirs_exist_ok=True)
+        except Exception:
+            new_workspace.mkdir(parents=True, exist_ok=True)
+    else:
+        new_workspace.mkdir(parents=True, exist_ok=True)
+
+    new_eng = Engagement(
+        organization_id=org_id,
+        name=new_name,
+        slug=new_slug,
+        platform=orig.platform,
+        target_url=orig.target_url,
+        status="READY",
+        current_step=orig.current_step,
+        in_scope=list(orig.in_scope or []),
+        out_of_scope=list(orig.out_of_scope or []),
+        out_of_scope_paths=list(orig.out_of_scope_paths or []),
+        authorized_test_accounts=list(orig.authorized_test_accounts or []),
+        allow_local_lab=orig.allow_local_lab,
+        identity_firewall_enabled=orig.identity_firewall_enabled,
+        rps_limit=orig.rps_limit,
+        auth_rate_cap_per_min=orig.auth_rate_cap_per_min,
+        circuit_breaker_enabled=orig.circuit_breaker_enabled,
+        burp_mode=orig.burp_mode,
+        burp_upstream_url=orig.burp_upstream_url,
+        max_parallel_hunters=orig.max_parallel_hunters,
+        token_budget_usd=orig.token_budget_usd,
+        custom_objective=orig.custom_objective,
+        workspace_path=str(new_workspace),
+        coverage_mapped=orig.coverage_mapped,
+        coverage_deep=0,
+        coverage_unknown=orig.coverage_unknown,
+        bounty_summary=orig.bounty_summary,
+        rules_summary=orig.rules_summary,
+        js_files=list(orig.js_files or []),
+    )
+    db.add(new_eng)
+    await db.flush()
+
+    orig_stages = (
+        await db.execute(select(StageConfig).where(StageConfig.engagement_id == orig.id))
+    ).scalars().all()
+    for st in orig_stages:
+        db.add(
+            StageConfig(
+                organization_id=org_id,
+                engagement_id=new_eng.id,
+                stage_role=st.stage_role,
+                provider=st.provider,
+                model_name=st.model_name,
+                temperature=st.temperature,
+                max_tokens=st.max_tokens,
+                budget_cap_usd=st.budget_cap_usd,
+                custom_objective=st.custom_objective,
+                enabled=st.enabled,
+            )
+        )
+
+    db.add(
+        AuditLog(
+            organization_id=org_id,
+            engagement_id=new_eng.id,
+            user_id=current_user.id,
+            action="engagement.rerun_cloned",
+            severity="info",
+            message=f"Cloned new Re-Run session '{new_eng.name}' from '{orig.name}' ({orig.id})",
+            details={"cloned_from_id": orig.id, "new_engagement_id": new_eng.id},
+        )
+    )
+    await db.commit()
+    await db.refresh(new_eng)
+
+    await safety_proxy_client.sync_policy(new_eng)
     run = await orchestrator.rerun_from_checkpoint(
-        engagement_id=eng.id,
-        organization_id=current_user.organization_id,
+        engagement_id=new_eng.id,
+        organization_id=org_id,
         auto_execute=auto_execute,
     )
+    await sync_command_center_json(db, org_id, include_proxy_rps=False)
     return {
         "ok": True,
-        "engagement_id": eng.id,
+        "engagement_id": new_eng.id,
+        "cloned_from_id": orig.id,
+        "name": new_eng.name,
         "run_id": run.id,
         "state": run.state,
         "step_mode": run.step_mode,
