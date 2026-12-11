@@ -417,14 +417,14 @@ export default function CommandCenterPage() {
           </div>
 
           {/* Guardrail Interventions Feed */}
-          <div className="xl:col-span-4 rounded-xl tactical-card overflow-hidden flex flex-col">
-            <div className="px-5 py-4 border-b border-obsidian-border">
+          <div className="xl:col-span-4 rounded-xl tactical-card overflow-hidden flex flex-col xl:sticky xl:top-20 xl:self-start xl:max-h-[calc(100vh-6rem)]">
+            <div className="px-5 py-4 border-b border-obsidian-border shrink-0">
               <h2 className="font-display text-base font-semibold text-white">
                 {t("dashboard.guardrailFeedTitle")}
               </h2>
               <p className="text-xs text-slate-400">{t("dashboard.guardrailFeedSubtitle")}</p>
             </div>
-            <div className="p-4 space-y-3 flex-1">
+            <div className="p-4 space-y-3 flex-1 overflow-y-auto">
               {data.recent_guardrail_events.length === 0 ? (
                 <div className="h-full min-h-[140px] rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-4 text-center text-xs font-mono text-slate-500">
                   {t("dashboard.guardrailFeedEmpty")}

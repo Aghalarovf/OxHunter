@@ -124,8 +124,8 @@ export function AppShell({
   return (
     <div className="min-h-screen flex bg-obsidian-root text-slate-100">
       {/* Persistent Tactical Rail */}
-      <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r border-obsidian-border bg-[#080B12]">
-        <div className="h-16 px-5 flex items-center gap-3 border-b border-obsidian-border">
+      <aside className="hidden lg:flex w-64 shrink-0 flex-col border-r border-obsidian-border bg-[#080B12] sticky top-0 h-screen overflow-hidden">
+        <div className="h-16 shrink-0 px-5 flex items-center gap-3 border-b border-obsidian-border">
           <BrandMark size={32} />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -142,7 +142,7 @@ export function AppShell({
           </div>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1">
+        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
           <div className="px-2.5 pb-2 text-[10px] font-mono uppercase tracking-widest text-slate-500">
             {t("nav.sectionOperations")}
           </div>

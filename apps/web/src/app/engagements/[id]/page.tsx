@@ -521,7 +521,7 @@ export default function LiveMissionControlPage({
             )}
           </div>
 
-          <div className="xl:col-span-7 rounded-xl tactical-card flex flex-col overflow-hidden">
+          <div className="xl:col-span-7 rounded-xl tactical-card flex flex-col overflow-hidden xl:sticky xl:top-20 xl:self-start">
             <div className="px-5 py-3.5 border-b border-obsidian-border flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Terminal className="h-4 w-4 text-tactical-cyan" />

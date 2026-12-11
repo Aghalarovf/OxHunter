@@ -60,3 +60,7 @@ logs/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Knowledge Graph (local)
+graphify-out/
+.graphify*

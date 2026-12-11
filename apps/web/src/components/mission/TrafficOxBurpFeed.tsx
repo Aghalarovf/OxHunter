@@ -134,8 +134,8 @@ export function TrafficOxBurpFeed({
       </div>
 
       {/* OxBurp JS-Files Panel */}
-      <div className="xl:col-span-4 rounded-xl tactical-card overflow-hidden flex flex-col">
-        <div className="px-5 py-4 border-b border-obsidian-border">
+      <div className="xl:col-span-4 rounded-xl tactical-card overflow-hidden flex flex-col xl:sticky xl:top-20 xl:self-start xl:max-h-[calc(100vh-6rem)]">
+        <div className="px-5 py-4 border-b border-obsidian-border shrink-0">
           <div className="flex items-center gap-2">
             <FileCode2 className="h-4 w-4 text-tactical-cyan" />
             <h3 className="font-display text-base font-semibold text-white">
@@ -145,7 +145,7 @@ export function TrafficOxBurpFeed({
           <p className="mt-0.5 text-xs text-slate-400">{t("mission.oxburpJsSubtitle")}</p>
         </div>
 
-        <div className="p-4 space-y-3 flex-1">
+        <div className="p-4 space-y-3 flex-1 overflow-y-auto">
           {jsFiles.length === 0 ? (
             <div className="h-full min-h-[140px] rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-4 text-center text-xs font-mono text-slate-500">
               {t("mission.oxburpJsEmpty")}

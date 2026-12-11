@@ -265,8 +265,8 @@ export default function FindingsReportCenterPage({
             <p className="text-sm text-slate-400">{t("findings.emptyStateDesc")}</p>
           </div>
         ) : (
-          <div className="grid xl:grid-cols-12 gap-4">
-            <div className="xl:col-span-4 space-y-2.5">
+          <div className="grid xl:grid-cols-12 gap-4 items-start">
+            <div className="xl:col-span-4 space-y-2.5 xl:sticky xl:top-20 xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto pr-1">
               {filtered.map((item) => {
                 const isSelected = activeFinding?.id === item.id;
                 return (
@@ -303,7 +303,7 @@ export default function FindingsReportCenterPage({
             </div>
 
             {activeFinding && (
-              <div className="xl:col-span-8 space-y-4">
+              <div className="xl:col-span-8 space-y-4 xl:sticky xl:top-20 xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto pr-1">
                 <div className="p-5 rounded-xl tactical-card space-y-4">
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">

@@ -51,6 +51,7 @@ IGNORED_DIR_NAMES: frozenset[str] = frozenset(
         "htmlcov",
         ".idea",
         ".vscode",
+        "graphify-out",
     }
 )
 
