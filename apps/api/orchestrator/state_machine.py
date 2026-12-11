@@ -884,6 +884,23 @@ class TwoStepOrchestrator:
                     actor_env=actor_env,
                     step_delay=step_delay_seconds,
                 )
+
+                # 4B. Autonomous Free-Form Deep Audit (after VerumX8 skill waves complete)
+                freeform_candidates = await self._run_autonomous_deep_audit(
+                    runtime=runtime,
+                    engagement_slug=eng_slug,
+                    target_url=eng_target_url,
+                    in_scope=eng_in_scope,
+                    discovered_endpoints=discovered_endpoints,
+                    prior_candidates=candidates,
+                    workspace_path=eng_workspace,
+                    stage_configs=stage_configs,
+                    tools=available_tools,
+                    actor_env=actor_env,
+                    step_delay=step_delay_seconds,
+                )
+                candidates.extend(freeform_candidates)
+
                 self._save_checkpoint(
                     eng_workspace,
                     OrchestratorState.STEP2_REPLAY_VERIFY if candidates else OrchestratorState.REPORTING,
@@ -1513,6 +1530,221 @@ class TwoStepOrchestrator:
             for t in tasks:
                 runtime.worker_tasks.discard(t)
         return candidates
+
+    async def _run_autonomous_deep_audit(
+        self,
+        runtime: RunRuntime,
+        engagement_slug: str,
+        target_url: str,
+        in_scope: List[str],
+        discovered_endpoints: List[Dict[str, str]],
+        prior_candidates: List[Dict[str, Any]],
+        workspace_path: str,
+        stage_configs: Dict[str, StageRoutingConfig],
+        tools: Dict[str, Any],
+        actor_env: Dict[str, str],
+        step_delay: float,
+        max_turns: int = 6,
+    ) -> List[Dict[str, Any]]:
+        """Free-form autonomous security assessment phase running after structured VerumX8 skill waves."""
+        safe_base = _normalize_target_url(target_url, in_scope)
+        if not safe_base:
+            return []
+
+        worker_name = "autonomous-pentester"
+        async with db_manager.session() as db:
+            job = WaveJob(
+                organization_id=runtime.organization_id,
+                engagement_id=runtime.engagement_id,
+                run_id=runtime.run_id,
+                wave_number=2,
+                worker_name=worker_name,
+                stage_role="wave_hunter",
+                target_path=safe_base,
+                hunt_kind="autonomous-deep-audit",
+                status="RUNNING",
+            )
+            db.add(job)
+            await db.commit()
+            await db.refresh(job)
+            job_id = job.id
+
+        await self.bus.publish(
+            runtime.engagement_id,
+            "wave_update",
+            {
+                "job_id": job_id,
+                "worker_name": worker_name,
+                "target_path": safe_base,
+                "hunt_kind": "autonomous-deep-audit",
+                "status": "RUNNING",
+                "summary": "VerumX8 skill waves finished; starting free-form autonomous security assessment.",
+            },
+            run_id=runtime.run_id,
+        )
+
+        new_candidates: List[Dict[str, Any]] = []
+        history: List[Dict[str, Any]] = []
+        total_tokens = 0
+        total_cost = 0.0
+        last_provider = ""
+        last_model = ""
+        final_summary = ""
+        last_tool_argv: List[str] = []
+        last_tool_out: Dict[str, Any] = {}
+
+        endpoint_sample = [
+            f"{ep.get('method', 'GET')} {ep.get('path', '/')}"
+            for ep in discovered_endpoints[:40]
+            if isinstance(ep, dict)
+        ]
+
+        for turn in range(1, max_turns + 1):
+            await self._check_control(runtime, step_delay)
+            is_final = turn == max_turns
+
+            res = await self._invoke_stage_llm(
+                runtime,
+                "wave_hunter",
+                (
+                    "You are an autonomous senior security researcher running in FREE-FORM mode after the structured "
+                    "VerumX8 skill phase has completed. You have full shell access inside the dedicated Docker container "
+                    "(verumx-runner: bash, python3, curl, httpx, katana, subfinder, apt-get, pip, go install).\n"
+                    "Think independently like a real pentester auditing an authorized scope:\n"
+                    "- Review the full target surface, uncover deeper attack paths missed by structured waves, "
+                    "inspect application logic, API parameters, authentication/session behavior, client-side JS sinks, "
+                    "and configuration/header weaknesses.\n"
+                    "- You may run any command or Python script in the container to investigate and verify hypotheses.\n"
+                    "- NEVER fabricate findings. Only report a candidate when concrete proof exists in real tool output.\n"
+                    "Respond ONLY in strict JSON using ONE of these actions:\n"
+                    '1) {"action": "run_tool", "tool_argv": ["bash", "-lc", "..."], "rationale": "..."}\n'
+                    '2) {"action": "report_candidate", "summary": "...", "continue": true|false, '
+                    '"candidate": {"title": "...", "vulnerability_class": "...", "cwe_id": "CWE-...", '
+                    '"severity": "critical|high|medium|low", "cvss_score": 7.5, "endpoint": "...", '
+                    '"http_method": "GET|POST", "evidence": "...", "impact": "...", "remediation": "..."}}\n'
+                    '3) {"action": "finish", "summary": "..."}'
+                ),
+                json.dumps(
+                    {
+                        "worker": worker_name,
+                        "turn": turn,
+                        "max_turns": max_turns,
+                        "is_final_turn": is_final,
+                        "target_url": safe_base,
+                        "in_scope": in_scope,
+                        "discovered_endpoints": endpoint_sample,
+                        "prior_candidate_count": len(prior_candidates) + len(new_candidates),
+                        "available_tools": tools,
+                        "active_objective": runtime.active_objective,
+                        "recent_turns": history[-4:],
+                    }
+                ),
+                stage_configs,
+            )
+
+            total_tokens += int(res["tokens"])
+            total_cost = round(total_cost + float(res["cost_usd"]), 6)
+            last_provider = res["provider"]
+            last_model = res["model_name"]
+            parsed = res.get("parsed") or {}
+            action = str(parsed.get("action") or ("finish" if is_final else "run_tool")).lower()
+
+            if action == "report_candidate" and isinstance(parsed.get("candidate"), dict) and last_tool_out:
+                cand_obj = parsed["candidate"]
+                hunt_obs_id = f"OBS-HUNT-{uuid.uuid4().hex[:8].upper()}"
+                await self._record_observation(
+                    runtime=runtime,
+                    engagement_slug=engagement_slug,
+                    workspace_path=workspace_path,
+                    role="hunt",
+                    obs_id=hunt_obs_id,
+                    payload={
+                        "worker": worker_name,
+                        "endpoint": cand_obj.get("endpoint") or safe_base,
+                        "command": last_tool_argv,
+                        "exit_code": last_tool_out.get("exit_code"),
+                        "stdout_excerpt": str(last_tool_out.get("stdout", ""))[:1500],
+                    },
+                    has_verumx8=bool(tools.get("verumx8")),
+                )
+                new_candidates.append(
+                    {
+                        "target_path": str(cand_obj.get("endpoint") or safe_base),
+                        "endpoint": str(cand_obj.get("endpoint") or safe_base),
+                        "http_method": str(cand_obj.get("http_method") or "GET").upper(),
+                        "hunt_kind": "autonomous-deep-audit",
+                        "hunt_observation_id": hunt_obs_id,
+                        "hunt_stdout": str(last_tool_out.get("stdout", ""))[:2000],
+                        "reproduction_argv": last_tool_argv or ["curl", "-i", "-sS", "-m", "15", safe_base],
+                        "candidate": cand_obj,
+                    }
+                )
+                final_summary = str(parsed.get("summary") or cand_obj.get("title") or "")[:500]
+                if not bool(parsed.get("continue", False)) or is_final:
+                    break
+                continue
+
+            if action == "finish" or (is_final and action != "run_tool"):
+                final_summary = str(parsed.get("summary") or res.get("content", ""))[:500]
+                break
+
+            tool_argv = parsed.get("tool_argv")
+            if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
+                final_summary = str(parsed.get("summary") or "Autonomous deep audit completed.")[:500]
+                break
+
+            last_tool_argv = tool_argv
+            tool_out = await self._run_sandbox_tool(
+                runtime,
+                engagement_slug,
+                "wave_hunter",
+                tool_argv,
+                timeout_seconds=90,
+                env_overrides=actor_env,
+            )
+            last_tool_out = tool_out
+            history.append(
+                {
+                    "turn": turn,
+                    "rationale": str(parsed.get("rationale") or "")[:300],
+                    "command": tool_argv,
+                    "exit_code": tool_out.get("exit_code"),
+                    "stdout": str(tool_out.get("stdout", ""))[:3500],
+                    "stderr": str(tool_out.get("stderr", ""))[:800],
+                }
+            )
+
+        async with db_manager.session() as db:
+            job = await db.get(WaveJob, job_id)
+            if job:
+                job.status = "COMPLETED"
+                job.attempts = len(history) or 1
+                job.provider = last_provider
+                job.model_name = last_model
+                job.tokens_used = total_tokens
+                job.cost_usd = total_cost
+                job.summary = final_summary or f"Autonomous audit completed ({len(history)} turns, {len(new_candidates)} candidate(s))."
+                job.result_payload = {
+                    "turns": len(history),
+                    "candidates_found": len(new_candidates),
+                }
+                job.completed_at = datetime.now(timezone.utc)
+            await db.commit()
+
+        await self.bus.publish(
+            runtime.engagement_id,
+            "wave_update",
+            {
+                "job_id": job_id,
+                "worker_name": worker_name,
+                "target_path": safe_base,
+                "hunt_kind": "autonomous-deep-audit",
+                "status": "COMPLETED",
+                "summary": final_summary or f"Completed {len(history)} autonomous turns ({len(new_candidates)} candidate(s)).",
+            },
+            run_id=runtime.run_id,
+        )
+        return new_candidates
 
     async def _run_replay_validation(
         self,
