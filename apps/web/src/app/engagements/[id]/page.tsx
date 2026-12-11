@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useEffect, useState } from "react";
+import React, { use, useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -25,22 +25,13 @@ import { TrafficOxBurpFeed } from "@/components/mission/TrafficOxBurpFeed";
 import { DualActorHealth } from "@/components/mission/DualActorHealth";
 import { useI18n } from "@/lib/i18n";
 import {
+  ApiError,
   controlEngagementAction,
   createEngagementWebSocket,
   fetchEngagementBundle,
   injectLiveObjective,
   switchEngagementStep,
 } from "@/lib/api";
-import {
-  DEMO_ENGAGEMENT_DETAIL,
-  DEMO_GRAPH,
-  DEMO_MATRIX,
-  DEMO_OXBURP_JS,
-  DEMO_REASONING_STREAM,
-  DEMO_SESSIONS,
-  DEMO_TRAFFIC,
-  DEMO_WAVES,
-} from "@/lib/demo-data";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
 import type {
   ActorSessionHealth,
@@ -65,37 +56,57 @@ export default function LiveMissionControlPage({
   const { id } = use(params);
   const { t, tDynamic } = useI18n();
 
-  const [apiLive, setApiLive] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState<string | null>(null);
   const [wsLive, setWsLive] = useState(false);
-  const [detail, setDetail] = useState<EngagementDetail>({ ...DEMO_ENGAGEMENT_DETAIL, id });
-  const [waves, setWaves] = useState<WaveWorker[]>(DEMO_WAVES);
-  const [reasoning, setReasoning] = useState<ReasoningEvent[]>(DEMO_REASONING_STREAM);
-  const [graph, setGraph] = useState<SurfaceGraphData>(DEMO_GRAPH);
-  const [matrix, setMatrix] = useState<AuthMatrixRow[]>(DEMO_MATRIX);
-  const [traffic, setTraffic] = useState<TrafficRecord[]>(DEMO_TRAFFIC);
-  const [jsFiles, setJsFiles] = useState<OxBurpJsEntry[]>(DEMO_OXBURP_JS);
-  const [sessions, setSessions] = useState<ActorSessionHealth[]>(DEMO_SESSIONS);
+
+  const [detail, setDetail] = useState<EngagementDetail | null>(null);
+  const [waves, setWaves] = useState<WaveWorker[]>([]);
+  const [reasoning, setReasoning] = useState<ReasoningEvent[]>([]);
+  const [graph, setGraph] = useState<SurfaceGraphData>({ nodes: [], edges: [] });
+  const [matrix, setMatrix] = useState<AuthMatrixRow[]>([]);
+  const [traffic, setTraffic] = useState<TrafficRecord[]>([]);
+  const [jsFiles, setJsFiles] = useState<OxBurpJsEntry[]>([]);
+  const [sessions, setSessions] = useState<ActorSessionHealth[]>([]);
 
   const [activeTab, setActiveTab] = useState<MissionTab>("graph");
   const [objectiveStage, setObjectiveStage] = useState<StageRole>("wave_hunter");
   const [objectiveInput, setObjectiveInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [killModalOpen, setKillModalOpen] = useState(false);
 
+  const loadMission = useCallback(async () => {
+    setLoading(true);
+    setApiError(null);
+    try {
+      const bundle = await fetchEngagementBundle(id);
+      setDetail(bundle.detail);
+      setWaves(bundle.waves);
+      setReasoning(bundle.reasoning);
+      setGraph(bundle.graph);
+      setMatrix(bundle.matrix);
+      setTraffic(bundle.traffic);
+      setJsFiles(bundle.oxburpJs);
+      setSessions(bundle.sessions);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setApiError(
+          err.unreachable
+            ? t("common.apiUnreachable", { url: err.detail })
+            : err.detail
+        );
+      } else {
+        setApiError(t("auth.errorApiUnreachable"));
+      }
+      setDetail(null);
+    } finally {
+      setLoading(false);
+    }
+  }, [id, t]);
+
   useEffect(() => {
-    let active = true;
-    fetchEngagementBundle(id).then((res) => {
-      if (!active) return;
-      setApiLive(res.live);
-      setDetail(res.data.detail);
-      setWaves(res.data.waves);
-      setReasoning(res.data.reasoning);
-      setGraph(res.data.graph);
-      setMatrix(res.data.matrix);
-      setTraffic(res.data.traffic);
-      setJsFiles(res.data.oxburpJs);
-      setSessions(res.data.sessions);
-    });
+    void loadMission();
 
     const disconnect = createEngagementWebSocket(
       id,
@@ -107,13 +118,17 @@ export default function LiveMissionControlPage({
             ? body.message
             : typeof body.objective === "string"
             ? body.objective
+            : typeof body.summary === "string"
+            ? body.summary
+            : typeof body.to === "string"
+            ? `${String(body.from || "")} -> ${body.to}`.trim()
             : typeof body.state === "string"
             ? `${evType}: ${body.state}`
             : "";
 
         if (msg) {
           const nextEv: ReasoningEvent = {
-            id: `ws-${Date.now()}`,
+            id: String(payload.event_id || `ws-${Date.now()}`),
             timestamp: new Date().toLocaleTimeString(),
             agent: String(body.agent || body.worker_name || evType || "orchestrator"),
             stage: (body.stage_role as StageRole) || "coordinator",
@@ -122,82 +137,171 @@ export default function LiveMissionControlPage({
                 ? "objective"
                 : evType === "finding_verified"
                 ? "finding"
+                : evType === "kill_switch"
+                ? "guardrail"
                 : "thought",
             tool_name: evType || undefined,
             message: msg,
-            status: evType === "finding_verified" ? "verified" : "ok",
+            status:
+              evType === "finding_verified"
+                ? "verified"
+                : evType === "kill_switch"
+                ? "blocked"
+                : "ok",
           };
-          setReasoning((prev) => [nextEv, ...prev].slice(0, 60));
+          setReasoning((prev) => [nextEv, ...prev].slice(0, 80));
+        }
+
+        if (evType === "coverage_update" && body) {
+          setDetail((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  coverage: {
+                    mapped: Number(body.mapped ?? prev.coverage.mapped),
+                    deep: Number(body.deep ?? prev.coverage.deep),
+                    unknown: Number(body.unknown ?? prev.coverage.unknown),
+                  },
+                }
+              : prev
+          );
+        }
+        if (evType === "state_transition" && typeof body.to === "string") {
+          setDetail((prev) =>
+            prev ? { ...prev, state: body.to as EngagementDetail["state"] } : prev
+          );
         }
       },
       (connected) => setWsLive(connected)
     );
 
     return () => {
-      active = false;
       disconnect();
     };
-  }, [id]);
+  }, [id, loadMission]);
 
   const handleStepSwitch = async (nextStep: 1 | 2) => {
-    await switchEngagementStep(id, nextStep);
-    setDetail((prev) => ({
-      ...prev,
-      active_step: nextStep,
-      state: nextStep === 1 ? "STEP1_WAVE_HUNT" : "STEP2_REPLAY_VERIFY",
-    }));
-    setNotice(
-      t("mission.stepSwitchNotice", {
-        step: nextStep === 1 ? t("mission.telemetryStep1") : t("mission.telemetryStep2"),
-      })
-    );
+    setActionError(null);
+    try {
+      await switchEngagementStep(id, nextStep);
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              active_step: nextStep,
+              state: nextStep === 1 ? "STEP1_WAVE_HUNT" : "STEP2_REPLAY_VERIFY",
+            }
+          : prev
+      );
+      setNotice(
+        t("mission.stepSwitchNotice", {
+          step: nextStep === 1 ? t("mission.telemetryStep1") : t("mission.telemetryStep2"),
+        })
+      );
+    } catch (err) {
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail: detailMsg }));
+    }
   };
 
   const handlePauseResume = async () => {
+    if (!detail) return;
+    setActionError(null);
     const isPaused = detail.state === "PAUSED";
-    await controlEngagementAction(id, isPaused ? "resume" : "pause");
-    setDetail((prev) => ({
-      ...prev,
-      state: isPaused
-        ? prev.active_step === 1
-          ? "STEP1_WAVE_HUNT"
-          : "STEP2_REPLAY_VERIFY"
-        : "PAUSED",
-    }));
+    try {
+      await controlEngagementAction(id, isPaused ? "resume" : "pause");
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              state: isPaused
+                ? prev.active_step === 1
+                  ? "STEP1_WAVE_HUNT"
+                  : "STEP2_REPLAY_VERIFY"
+                : "PAUSED",
+            }
+          : prev
+      );
+    } catch (err) {
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail: detailMsg }));
+    }
   };
 
   const handleConfirmKill = async () => {
-    await controlEngagementAction(id, "kill");
-    setDetail((prev) => ({ ...prev, state: "KILLED", live_rps: 0, active_waves: 0 }));
-    setWaves((prev) => prev.map((w) => ({ ...w, status: "KILLED" })));
-    setKillModalOpen(false);
+    setActionError(null);
+    try {
+      await controlEngagementAction(id, "kill");
+      setDetail((prev) => (prev ? { ...prev, state: "KILLED", live_rps: 0, active_waves: 0 } : prev));
+      setWaves((prev) => prev.map((w) => ({ ...w, status: "KILLED" })));
+      setKillModalOpen(false);
+    } catch (err) {
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail: detailMsg }));
+      setKillModalOpen(false);
+    }
   };
 
   const handleInjectObjective = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!objectiveInput.trim()) return;
+    setActionError(null);
     const text = objectiveInput.trim();
-    await injectLiveObjective(id, objectiveStage, text);
-    const ev: ReasoningEvent = {
-      id: `obj-${Date.now()}`,
-      timestamp: new Date().toLocaleTimeString(),
-      agent: "operator",
-      stage: objectiveStage,
-      kind: "objective",
-      tool_name: "live_objective_injector",
-      message: text,
-      status: "ok",
-    };
-    setReasoning((prev) => [ev, ...prev]);
-    setObjectiveInput("");
-    setNotice(t("mission.objectiveInjectedAck", { stage: tDynamic(`roles.${objectiveStage}`) }));
+    try {
+      await injectLiveObjective(id, objectiveStage, text);
+      const ev: ReasoningEvent = {
+        id: `obj-${Date.now()}`,
+        timestamp: new Date().toLocaleTimeString(),
+        agent: "operator",
+        stage: objectiveStage,
+        kind: "objective",
+        tool_name: "live_objective_injector",
+        message: text,
+        status: "ok",
+      };
+      setReasoning((prev) => [ev, ...prev]);
+      setObjectiveInput("");
+      setNotice(t("mission.objectiveInjectedAck", { stage: tDynamic(`roles.${objectiveStage}`) }));
+    } catch (err) {
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail: detailMsg }));
+    }
   };
+
+  if (loading && !detail) {
+    return (
+      <AppShell apiError={apiError} onRetry={loadMission} activeEngagementId={id}>
+        <div className="p-12 rounded-xl tactical-card text-center font-mono text-xs text-slate-400">
+          {t("app.loading")}
+        </div>
+      </AppShell>
+    );
+  }
+
+  if (!detail) {
+    return (
+      <AppShell apiError={apiError} onRetry={loadMission}>
+        <div className="p-12 rounded-xl tactical-card text-center space-y-3">
+          <div className="font-display text-xl font-bold text-white">
+            {t("mission.notFoundTitle")}
+          </div>
+          <p className="text-sm text-slate-400">{t("mission.notFoundDesc")}</p>
+          <Link
+            href="/"
+            className="inline-flex items-center px-4 py-2 rounded-lg bg-tactical-cyan/15 border border-tactical-cyan/40 text-xs font-mono text-tactical-cyan"
+          >
+            {t("mission.returnCommandCenter")}
+          </Link>
+        </div>
+      </AppShell>
+    );
+  }
 
   const isKilled = detail.state === "KILLED";
   const isPaused = detail.state === "PAUSED";
 
   return (
-    <AppShell apiLive={apiLive} activeEngagementId={id}>
+    <AppShell apiError={apiError} onRetry={loadMission} activeEngagementId={id}>
       <div className="space-y-5">
         {/* Persistent Top Telemetry Bar */}
         <div className="p-4 rounded-xl tactical-card border-obsidian-borderStrong space-y-4">
@@ -257,7 +361,6 @@ export default function LiveMissionControlPage({
 
           {/* Telemetry Metrics Strip */}
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-3 border-t border-obsidian-border items-center">
-            {/* Step 1 / Step 2 Mode Switcher */}
             <div className="md:col-span-4 grid grid-cols-2 p-1 rounded-lg bg-obsidian-root border border-obsidian-border">
               <button
                 type="button"
@@ -287,7 +390,6 @@ export default function LiveMissionControlPage({
               </button>
             </div>
 
-            {/* VerumX8 Coverage Triple */}
             <div className="md:col-span-4 px-3.5 py-2 rounded-lg bg-obsidian-root border border-obsidian-border flex items-center justify-between gap-2">
               <span className="text-[11px] font-mono uppercase text-slate-500">
                 {t("mission.coverageLabel")}
@@ -307,7 +409,6 @@ export default function LiveMissionControlPage({
               </div>
             </div>
 
-            {/* Live RPS + Token/$ Meter */}
             <div className="md:col-span-4 grid grid-cols-2 gap-2.5">
               <div className="px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border flex items-center justify-between text-xs font-mono">
                 <span className="text-slate-500">{t("mission.liveRpsLabel")}</span>
@@ -332,6 +433,19 @@ export default function LiveMissionControlPage({
           </div>
         )}
 
+        {actionError && (
+          <div className="px-4 py-2.5 rounded-lg bg-tactical-crimson/12 border border-tactical-crimson/40 text-xs font-mono text-tactical-crimson flex items-center justify-between">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-slate-400 hover:text-white"
+            >
+              ×
+            </button>
+          </div>
+        )}
+
         {notice && !isKilled && (
           <div className="px-4 py-2.5 rounded-lg bg-tactical-cyan/10 border border-tactical-cyan/35 text-xs font-mono text-tactical-cyan flex items-center justify-between">
             <span>{notice}</span>
@@ -347,7 +461,6 @@ export default function LiveMissionControlPage({
 
         {/* Parallel Wave Hunters + Live Reasoning Stream & Objective Injector */}
         <div className="grid xl:grid-cols-12 gap-4">
-          {/* Parallel Wave Hunter Cards */}
           <div className="xl:col-span-5 space-y-3">
             <div className="flex items-center justify-between">
               <div>
@@ -361,48 +474,53 @@ export default function LiveMissionControlPage({
               <Cpu className="h-4 w-4 text-tactical-cyan" />
             </div>
 
-            {waves.map((w) => (
-              <div key={w.id} className="p-4 rounded-xl tactical-card space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="font-display text-sm font-semibold text-white">{w.name}</div>
-                    <div className="font-mono text-[11px] text-tactical-cyan mt-0.5">
-                      {w.target_surface}
+            {waves.length === 0 ? (
+              <div className="p-8 rounded-xl tactical-card text-center text-xs font-mono text-slate-500">
+                {t("mission.waveHuntersEmpty")}
+              </div>
+            ) : (
+              waves.map((w) => (
+                <div key={w.id} className="p-4 rounded-xl tactical-card space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-display text-sm font-semibold text-white">{w.name}</div>
+                      <div className="font-mono text-[11px] text-tactical-cyan mt-0.5">
+                        {w.target_surface}
+                      </div>
+                    </div>
+                    <span
+                      className={cn(
+                        "px-2 py-0.5 rounded border text-[10px] font-mono font-semibold",
+                        w.status === "KILLED"
+                          ? "bg-tactical-crimson/15 text-tactical-crimson border-tactical-crimson/40"
+                          : "bg-tactical-emerald/15 text-tactical-emerald border-tactical-emerald/40"
+                      )}
+                    >
+                      {tDynamic(`status.${w.status}`)}
+                    </span>
+                  </div>
+
+                  {w.objective && <p className="text-xs text-slate-400">{w.objective}</p>}
+
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[11px] font-mono">
+                      <span className="text-slate-500">
+                        {t("mission.waveModelBadge")}: {w.model || t("common.unknown")}
+                      </span>
+                      <span className="text-slate-300">{w.progress}%</span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-obsidian-root overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-tactical-cyan"
+                        style={{ width: `${w.progress}%` }}
+                      />
                     </div>
                   </div>
-                  <span
-                    className={cn(
-                      "px-2 py-0.5 rounded border text-[10px] font-mono font-semibold",
-                      w.status === "KILLED"
-                        ? "bg-tactical-crimson/15 text-tactical-crimson border-tactical-crimson/40"
-                        : "bg-tactical-emerald/15 text-tactical-emerald border-tactical-emerald/40"
-                    )}
-                  >
-                    {tDynamic(`status.${w.status}`)}
-                  </span>
                 </div>
-
-                <p className="text-xs text-slate-400">{w.objective}</p>
-
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[11px] font-mono">
-                    <span className="text-slate-500">
-                      {t("mission.waveModelBadge")}: {w.model}
-                    </span>
-                    <span className="text-slate-300">{w.progress}%</span>
-                  </div>
-                  <div className="h-1.5 rounded-full bg-obsidian-root overflow-hidden">
-                    <div
-                      className="h-full rounded-full bg-tactical-cyan"
-                      style={{ width: `${w.progress}%` }}
-                    />
-                  </div>
-                </div>
-              </div>
-            ))}
+              ))
+            )}
           </div>
 
-          {/* Live Explainable AI Reasoning & Tool Stream + Live Objective Injector */}
           <div className="xl:col-span-7 rounded-xl tactical-card flex flex-col overflow-hidden">
             <div className="px-5 py-3.5 border-b border-obsidian-border flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
@@ -415,44 +533,55 @@ export default function LiveMissionControlPage({
                 </div>
               </div>
 
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-[10px] font-mono text-tactical-cyan">
-                <Radio className="h-3 w-3 animate-pulse" />
-                <span>{wsLive ? t("mission.streamLive") : t("mission.streamSimulated")}</span>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-[10px] font-mono",
+                  wsLive ? "text-tactical-emerald" : "text-slate-400"
+                )}
+              >
+                <Radio className={cn("h-3 w-3", wsLive && "animate-pulse")} />
+                <span>{wsLive ? t("mission.streamLive") : t("mission.streamOffline")}</span>
               </span>
             </div>
 
-            <div className="flex-1 p-4 space-y-2.5 max-h-[340px] overflow-y-auto font-mono text-xs bg-[#080B12]">
-              {reasoning.map((ev) => (
-                <div
-                  key={ev.id}
-                  className={cn(
-                    "p-3 rounded-lg border",
-                    ev.status === "blocked"
-                      ? "bg-tactical-violet/10 border-tactical-violet/45"
-                      : ev.status === "verified"
-                      ? "bg-tactical-emerald/10 border-tactical-emerald/40"
-                      : ev.kind === "objective"
-                      ? "bg-tactical-cyan/10 border-tactical-cyan/45"
-                      : "bg-obsidian-card border-obsidian-border"
-                  )}
-                >
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] mb-1">
-                    <span className="text-slate-500">{ev.timestamp}</span>
-                    <span className="px-1.5 py-0.5 rounded bg-obsidian-root text-tactical-cyan">
-                      {ev.agent}
-                    </span>
-                    {ev.tool_name && (
-                      <span className="px-1.5 py-0.5 rounded bg-obsidian-elevated text-indigo-300">
-                        {ev.tool_name}
-                      </span>
-                    )}
-                    {ev.status === "blocked" && (
-                      <ShieldAlert className="h-3.5 w-3.5 text-tactical-violet" />
-                    )}
-                  </div>
-                  <div className="text-slate-200 leading-relaxed">{ev.message}</div>
+            <div className="flex-1 p-4 space-y-2.5 max-h-[340px] min-h-[200px] overflow-y-auto font-mono text-xs bg-[#080B12]">
+              {reasoning.length === 0 ? (
+                <div className="h-full flex items-center justify-center py-12 text-slate-500">
+                  {t("mission.reasoningStreamEmpty")}
                 </div>
-              ))}
+              ) : (
+                reasoning.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className={cn(
+                      "p-3 rounded-lg border",
+                      ev.status === "blocked"
+                        ? "bg-tactical-violet/10 border-tactical-violet/45"
+                        : ev.status === "verified"
+                        ? "bg-tactical-emerald/10 border-tactical-emerald/40"
+                        : ev.kind === "objective"
+                        ? "bg-tactical-cyan/10 border-tactical-cyan/45"
+                        : "bg-obsidian-card border-obsidian-border"
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center gap-2 text-[11px] mb-1">
+                      <span className="text-slate-500">{ev.timestamp}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-obsidian-root text-tactical-cyan">
+                        {ev.agent}
+                      </span>
+                      {ev.tool_name && (
+                        <span className="px-1.5 py-0.5 rounded bg-obsidian-elevated text-indigo-300">
+                          {ev.tool_name}
+                        </span>
+                      )}
+                      {ev.status === "blocked" && (
+                        <ShieldAlert className="h-3.5 w-3.5 text-tactical-violet" />
+                      )}
+                    </div>
+                    <div className="text-slate-200 leading-relaxed">{ev.message}</div>
+                  </div>
+                ))
+              )}
             </div>
 
             {/* Live Objective Injector */}
@@ -532,7 +661,9 @@ export default function LiveMissionControlPage({
           {activeTab === "graph" && <AttackSurfaceGraph graph={graph} />}
           {activeTab === "matrix" && <CoverageAuthMatrix rows={matrix} />}
           {activeTab === "traffic" && <TrafficOxBurpFeed traffic={traffic} jsFiles={jsFiles} />}
-          {activeTab === "sessions" && <DualActorHealth sessions={sessions} />}
+          {activeTab === "sessions" && (
+            <DualActorHealth sessions={sessions} onRefresh={loadMission} />
+          )}
         </div>
       </div>
 

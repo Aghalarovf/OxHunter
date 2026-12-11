@@ -27,7 +27,12 @@ for bin in "${FORBIDDEN_BINS[@]}"; do
     fi
 done
 
-if [[ $# -eq 0 ]] || [[ "${1}" == "idle" ]]; then
+if [[ $# -eq 0 ]] || [[ "${1}" == "serve" ]]; then
+    echo "[oxhunter-sandbox] Starting executor server (proxy=${VERUMX8_PROXY}, user=$(id -un))..."
+    exec python3 /opt/sandbox/executor_server.py
+fi
+
+if [[ "${1}" == "idle" ]]; then
     echo "[oxhunter-sandbox] Ready (proxy=${VERUMX8_PROXY}, user=$(id -un)). Waiting for orchestrator exec..."
     exec tail -f /dev/null
 fi

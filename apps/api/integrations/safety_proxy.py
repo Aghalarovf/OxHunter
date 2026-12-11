@@ -58,6 +58,9 @@ class SafetyProxyClient:
         except Exception as exc:
             return {"reachable": False, "error": str(exc)}
 
+    async def push_policy(self, engagement: Engagement) -> Dict[str, Any]:
+        return await self.sync_policy(engagement)
+
     async def sync_policy(self, engagement: Engagement) -> Dict[str, Any]:
         url = f"{self.base_url}/policy/{engagement.id}"
         payload = self.build_policy_payload(engagement)

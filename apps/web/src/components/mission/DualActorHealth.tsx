@@ -6,10 +6,15 @@ import { useI18n } from "@/lib/i18n";
 import { getResolvedApiBaseUrl, loadRuntimeConfig } from "@/lib/api";
 import type { ActorSessionHealth } from "@/lib/types";
 
-export function DualActorHealth({ sessions }: { sessions: ActorSessionHealth[] }) {
+export function DualActorHealth({
+  sessions,
+  onRefresh,
+}: {
+  sessions: ActorSessionHealth[];
+  onRefresh?: () => Promise<void> | void;
+}) {
   const { t } = useI18n();
   const [pinging, setPinging] = useState(false);
-  const [lastPingAck, setLastPingAck] = useState<string | null>(null);
   const [syncEndpointBase, setSyncEndpointBase] = useState<string>(() => getResolvedApiBaseUrl());
 
   useEffect(() => {
@@ -22,12 +27,13 @@ export function DualActorHealth({ sessions }: { sessions: ActorSessionHealth[] }
     };
   }, []);
 
-  const handlePing = () => {
+  const handlePing = async () => {
     setPinging(true);
-    setTimeout(() => {
+    try {
+      await onRefresh?.();
+    } finally {
       setPinging(false);
-      setLastPingAck(new Date().toLocaleTimeString());
-    }, 450);
+    }
   };
 
   return (
@@ -55,6 +61,16 @@ export function DualActorHealth({ sessions }: { sessions: ActorSessionHealth[] }
         </div>
       </div>
 
+      {sessions.length === 0 ? (
+        <div className="p-10 rounded-xl tactical-card text-center space-y-1.5">
+          <div className="font-display text-sm font-semibold text-white">
+            {t("mission.sessionsEmptyTitle")}
+          </div>
+          <p className="text-xs text-slate-400 max-w-lg mx-auto">
+            {t("mission.sessionsEmptyDesc")}
+          </p>
+        </div>
+      ) : (
       <div className="grid md:grid-cols-2 gap-4">
         {sessions.map((s) => {
           const ttlPercent = Math.min(
@@ -126,7 +142,7 @@ export function DualActorHealth({ sessions }: { sessions: ActorSessionHealth[] }
                     {t("mission.sessionKeepAlive")}
                   </div>
                   <div className="mt-1 text-slate-200">
-                    {lastPingAck || t("common.updatedAgo", { time: s.last_keepalive })}
+                    {s.last_keepalive || t("common.unknown")}
                   </div>
                 </div>
               </div>
@@ -158,6 +174,7 @@ export function DualActorHealth({ sessions }: { sessions: ActorSessionHealth[] }
           );
         })}
       </div>
+      )}
     </div>
   );
 }

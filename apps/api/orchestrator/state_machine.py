@@ -2,26 +2,44 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Set
+from pathlib import Path
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from sqlalchemy import select
 
 from core.db import db_manager
 from core.vault import get_vault
+from integrations.safety_proxy import SafetyProxyClient, safety_proxy_client
+from integrations.sandbox_client import SandboxClient, sandbox_client
 from llm.router import (
     DEFAULT_STAGE_MATRIX,
     BudgetExceededError,
     HybridLLMRouter,
     LLMRequest,
+    ProviderNotConfiguredError,
     StageRoutingConfig,
     llm_router,
 )
-from models.entities import AuditLog, Engagement, Finding, Run, StageConfig, VaultSecret, WaveJob
+from models.entities import (
+    AuditLog,
+    Engagement,
+    Finding,
+    Run,
+    SessionState,
+    StageConfig,
+    TrafficEvent,
+    VaultSecret,
+    WaveJob,
+)
 from orchestrator.events import EventBus, event_bus
+
+URL_EXTRACT_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
 
 
 class OrchestratorState(str, Enum):
@@ -68,6 +86,7 @@ ALLOWED_TRANSITIONS: Dict[OrchestratorState, Set[OrchestratorState]] = {
     OrchestratorState.STEP2_REPLAY_VERIFY: {
         OrchestratorState.STEP2_CRITIC_GATE,
         OrchestratorState.STEP1_WAVE_HUNT,
+        OrchestratorState.REPORTING,
         OrchestratorState.PAUSED,
         OrchestratorState.KILLED,
         OrchestratorState.FAILED,
@@ -106,7 +125,7 @@ def promote_finding_gate(
     hunt_observation_id: str,
     replay_observation_id: str,
     critic_verdict: str,
-) -> tuple[bool, str]:
+) -> Tuple[bool, str]:
     """Enforce VerumX8 promotion gate: distinct hunt + replay OBS and Critic SURVIVES."""
     if not hunt_observation_id or not hunt_observation_id.strip():
         return False, "DENIED: missing hunt_observation_id"
@@ -141,23 +160,34 @@ class RunRuntime:
 
 
 class TwoStepOrchestrator:
-    """Custom VerumX8 Two-Step State Machine Orchestrator with parallel waves, strict Replay/Critic separation, live Objective Injection, and Emergency Kill-Switch."""
+    """Real VerumX8 Two-Step State Machine Orchestrator wired to verumx-runner sandbox, Safety Proxy, and fail-closed HybridLLMRouter."""
 
     def __init__(
         self,
         router: Optional[HybridLLMRouter] = None,
         bus: Optional[EventBus] = None,
+        proxy_client: Optional[SafetyProxyClient] = None,
+        sandbox: Optional[SandboxClient] = None,
         kill_proxy_callback: Optional[Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]] = None,
+        kill_sandbox_callback: Optional[Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]] = None,
     ) -> None:
         self.router = router or llm_router
         self.bus = bus or event_bus
+        self.proxy_client = proxy_client or safety_proxy_client
+        self.sandbox = sandbox or sandbox_client
         self._kill_proxy_callback = kill_proxy_callback
+        self._kill_sandbox_callback = kill_sandbox_callback
         self._runtimes: Dict[str, RunRuntime] = {}
 
     def set_kill_proxy_callback(
-        self, callback: Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]
+        self, callback: Optional[Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]]
     ) -> None:
         self._kill_proxy_callback = callback
+
+    def set_kill_sandbox_callback(
+        self, callback: Optional[Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]]
+    ) -> None:
+        self._kill_sandbox_callback = callback
 
     def get_runtime(self, engagement_id: str) -> Optional[RunRuntime]:
         return self._runtimes.get(engagement_id)
@@ -176,7 +206,7 @@ class TwoStepOrchestrator:
         engagement_id: str,
         organization_id: str,
         auto_execute: bool = True,
-        step_delay_seconds: float = 0.02,
+        step_delay_seconds: float = 0.0,
     ) -> Run:
         existing = self._runtimes.get(engagement_id)
         if existing and existing.task and not existing.task.done() and not existing.killed:
@@ -331,6 +361,45 @@ class TwoStepOrchestrator:
                     return None
         return None
 
+    async def _load_dual_actor_env(self, engagement_id: str) -> Tuple[Dict[str, str], List[str]]:
+        """Decrypt synced Dual-Actor sessions into ephemeral env vars for sandbox tool execution."""
+        from integrations.session_bridge import session_bridge
+
+        env_vars: Dict[str, str] = {}
+        actors_present: List[str] = []
+        async with db_manager.session() as db:
+            rows = (
+                await db.execute(
+                    select(SessionState).where(SessionState.engagement_id == engagement_id)
+                )
+            ).scalars().all()
+            for row in rows:
+                try:
+                    mat = session_bridge.decrypt_session_material(row)
+                except Exception:
+                    continue
+                prefix = f"OXHUNTER_{row.actor.upper()}"
+                actors_present.append(row.actor)
+                if mat.get("cookies"):
+                    env_vars[f"{prefix}_COOKIE"] = mat["cookies"]
+                if mat.get("bearer"):
+                    env_vars[f"{prefix}_BEARER"] = mat["bearer"]
+                if mat.get("csrf"):
+                    env_vars[f"{prefix}_CSRF"] = mat["csrf"]
+        return env_vars, sorted(set(actors_present))
+
+    async def _refresh_live_rps(self, runtime: RunRuntime) -> float:
+        stats = await self.proxy_client.stats(runtime.engagement_id)
+        rps = 0.0
+        if stats.get("ok") and isinstance(stats.get("data"), dict):
+            rps = float(stats["data"].get("current_rps") or 0.0)
+        async with db_manager.session() as db:
+            run = await db.get(Run, runtime.run_id)
+            if run:
+                run.current_rps = rps
+                await db.commit()
+        return rps
+
     async def _invoke_stage_llm(
         self,
         runtime: RunRuntime,
@@ -340,7 +409,6 @@ class TwoStepOrchestrator:
         stage_configs: Dict[str, StageRoutingConfig],
     ) -> Dict[str, Any]:
         cfg = stage_configs.get(stage_role) or self.router.resolve_stage_config(stage_role)
-        # Apply live injected stage objective if updated mid-run
         if stage_role in runtime.stage_objectives:
             cfg = StageRoutingConfig(
                 stage_role=cfg.stage_role,
@@ -359,7 +427,7 @@ class TwoStepOrchestrator:
             spent_usd = eng.spent_usd if eng else 0.0
             budget_usd = eng.token_budget_usd if eng else 25.0
 
-        resp = await self.router.complete(
+        parsed, resp = await self.router.complete_json(
             LLMRequest(
                 stage_role=stage_role,
                 system_prompt=system_prompt,
@@ -371,11 +439,11 @@ class TwoStepOrchestrator:
                 spent_usd=spent_usd,
                 engagement_budget_usd=budget_usd,
                 stage_spent_usd=runtime.stage_spend.get(stage_role, 0.0),
-                allow_offline_simulation=True,
             )
         )
 
         runtime.stage_spend[stage_role] = runtime.stage_spend.get(stage_role, 0.0) + resp.cost_usd
+        live_rps = await self._refresh_live_rps(runtime)
 
         async with db_manager.session() as db:
             eng = await db.get(Engagement, runtime.engagement_id)
@@ -386,7 +454,7 @@ class TwoStepOrchestrator:
             if run:
                 run.cost_usd = round(run.cost_usd + resp.cost_usd, 6)
                 run.total_tokens += resp.total_tokens
-                run.current_rps = min(eng.rps_limit if eng else 8.0, 2.4)
+                run.current_rps = live_rps
             await db.commit()
 
         await self.bus.publish(
@@ -399,18 +467,53 @@ class TwoStepOrchestrator:
                 "tokens": resp.total_tokens,
                 "cost_usd": resp.cost_usd,
                 "injected_objectives": resp.injected_objectives,
-                "thought": resp.content[:600],
+                "thought": resp.content[:800],
             },
             run_id=runtime.run_id,
         )
         return {
             "content": resp.content,
+            "parsed": parsed,
             "provider": resp.provider,
             "model_name": resp.model_name,
             "tokens": resp.total_tokens,
             "cost_usd": resp.cost_usd,
             "injected_objectives": resp.injected_objectives,
         }
+
+    async def _run_sandbox_tool(
+        self,
+        runtime: RunRuntime,
+        engagement_slug: str,
+        stage_role: str,
+        argv: List[str],
+        timeout_seconds: int = 120,
+        env_overrides: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        await self._check_control(runtime, 0.0)
+        res = await self.sandbox.exec(
+            engagement_id=runtime.engagement_id,
+            engagement_slug=engagement_slug,
+            argv=argv,
+            timeout_seconds=timeout_seconds,
+            env_overrides=env_overrides,
+        )
+        await self.bus.publish(
+            runtime.engagement_id,
+            "telemetry",
+            {
+                "kind": "tool_exec",
+                "stage_role": stage_role,
+                "command": argv,
+                "exit_code": res.get("exit_code"),
+                "blocked": res.get("blocked", False),
+                "duration_ms": res.get("duration_ms", 0.0),
+                "stdout_preview": str(res.get("stdout", ""))[:500],
+                "stderr_preview": str(res.get("stderr", ""))[:300],
+            },
+            run_id=runtime.run_id,
+        )
+        return res
 
     async def _check_control(self, runtime: RunRuntime, delay: float) -> None:
         if runtime.killed:
@@ -421,85 +524,220 @@ class TwoStepOrchestrator:
         if delay > 0:
             await asyncio.sleep(delay)
 
+    @staticmethod
+    def _extract_endpoints_from_output(
+        stdout: str, source: str, allowed_hosts: Set[str]
+    ) -> List[Dict[str, str]]:
+        discovered: List[Dict[str, str]] = []
+        seen: Set[Tuple[str, str]] = set()
+        for url in URL_EXTRACT_RE.findall(stdout or ""):
+            parsed = urlparse(url)
+            host = parsed.netloc.lower()
+            if not host:
+                continue
+            if allowed_hosts and not any(
+                host == h or host.endswith("." + h) for h in allowed_hosts
+            ):
+                continue
+            path = parsed.path or "/"
+            key = ("GET", path)
+            if key not in seen:
+                seen.add(key)
+                discovered.append({"method": "GET", "path": path, "url": url, "source": source})
+        return discovered
+
+    async def _record_observation(
+        self,
+        runtime: RunRuntime,
+        engagement_slug: str,
+        workspace_path: str,
+        role: str,
+        obs_id: str,
+        payload: Dict[str, Any],
+        has_verumx8: bool,
+    ) -> None:
+        record = {
+            "observation_id": obs_id,
+            "role": role,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            **payload,
+        }
+        if has_verumx8:
+            await self._run_sandbox_tool(
+                runtime,
+                engagement_slug,
+                "observe",
+                [
+                    "python3",
+                    "/opt/verumx8/scripts/observe.py",
+                    "--role",
+                    role,
+                    "--id",
+                    obs_id,
+                    "--json",
+                    json.dumps(record)[:3000],
+                ],
+                timeout_seconds=30,
+            )
+        if workspace_path:
+            obs_file = Path(workspace_path) / "evidence" / "observations.jsonl"
+            obs_file.parent.mkdir(parents=True, exist_ok=True)
+            with obs_file.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record) + "\n")
+
     async def _execute_pipeline(
-        self, runtime: RunRuntime, step_delay_seconds: float = 0.02
+        self, runtime: RunRuntime, step_delay_seconds: float = 0.0
     ) -> None:
         try:
             stage_configs = await self._load_stage_configs(runtime.engagement_id)
 
-            # 1. SCOPE_COMPILE
+            async with db_manager.session() as db:
+                eng = await db.get(Engagement, runtime.engagement_id)
+                if not eng:
+                    raise RuntimeError("Engagement not found")
+                eng_slug = eng.slug
+                eng_target_url = eng.target_url
+                eng_in_scope = list(eng.in_scope or [])
+                eng_accounts = list(eng.authorized_test_accounts or [])
+                eng_workspace = eng.workspace_path
+
+            # 1. SCOPE_COMPILE: push policy to Safety Proxy & verify sandbox executor health
             await self._check_control(runtime, step_delay_seconds)
+            async with db_manager.session() as db:
+                eng_live = await db.get(Engagement, runtime.engagement_id)
+                if eng_live:
+                    await self.proxy_client.push_policy(eng_live)
+
+            sb_health = await self.sandbox.health()
+            if not sb_health.get("reachable"):
+                raise RuntimeError(
+                    f"Sandbox executor ({sb_health.get('url', self.sandbox.base_url)}) is unreachable: "
+                    f"{sb_health.get('error', sb_health.get('status', 'offline'))}"
+                )
+            available_tools: Dict[str, Any] = sb_health.get("tools") or {}
+
             await self._invoke_stage_llm(
                 runtime,
                 "coordinator",
-                "Compile engagement scope, guardrails, and authorized test accounts.",
-                f"Compile scope policy for engagement {runtime.engagement_id}",
+                "Compile engagement scope, safety guardrails, and Step 1 reconnaissance plan. Respond in concise JSON.",
+                json.dumps(
+                    {
+                        "engagement_id": runtime.engagement_id,
+                        "target_url": eng_target_url,
+                        "in_scope": eng_in_scope,
+                        "authorized_test_accounts": eng_accounts,
+                        "available_sandbox_tools": available_tools,
+                    }
+                ),
                 stage_configs,
             )
 
-            # 2. STEP1_RECON
+            # 2. STEP1_RECON: execute real recon tools in verumx-runner
             await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_RECON, "Scope compiled")
-            await self._invoke_stage_llm(
-                runtime,
-                "recon",
-                "Map in-scope endpoints, OpenAPI routes, and JS-extracted surfaces.",
-                "Produce initial Step 1 coverage baseline.",
-                stage_configs,
+            await self._transition(runtime, OrchestratorState.STEP1_RECON, "Scope compiled & sandbox healthy")
+            discovered_endpoints = await self._run_real_recon(
+                runtime=runtime,
+                engagement_slug=eng_slug,
+                target_url=eng_target_url,
+                in_scope=eng_in_scope,
+                workspace_path=eng_workspace,
+                tools=available_tools,
+                stage_configs=stage_configs,
             )
-            async with db_manager.session() as db:
-                eng = await db.get(Engagement, runtime.engagement_id)
-                if eng:
-                    eng.coverage_mapped = max(eng.coverage_mapped, 4)
-                    eng.coverage_unknown = max(eng.coverage_unknown, 2)
-                    await db.commit()
-                    await self.bus.publish(
-                        runtime.engagement_id,
-                        "coverage_update",
-                        {
-                            "mapped": eng.coverage_mapped,
-                            "deep": eng.coverage_deep,
-                            "unknown": eng.coverage_unknown,
-                        },
-                        run_id=runtime.run_id,
-                    )
 
-            # 3. STEP1_AUTH_MAP
+            # 3. STEP1_AUTH_MAP: use real Dual-Actor sessions if synced
             await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_AUTH_MAP, "Recon surface mapped")
+            await self._transition(runtime, OrchestratorState.STEP1_AUTH_MAP, "Recon surface synced")
+            actor_env, actors_present = await self._load_dual_actor_env(runtime.engagement_id)
+            if actors_present and discovered_endpoints and available_tools.get("verumx8"):
+                await self._run_sandbox_tool(
+                    runtime,
+                    eng_slug,
+                    "auth_mapper",
+                    [
+                        "python3",
+                        "/opt/verumx8/scripts/auth-matrix.py",
+                        "--engagement",
+                        eng_slug,
+                    ],
+                    timeout_seconds=90,
+                    env_overrides=actor_env,
+                )
             await self._invoke_stage_llm(
                 runtime,
                 "auth_mapper",
-                "Map Actor A (Alice) vs Actor B (Bob) access matrix strictly on authorized accounts.",
-                "Generate initial identity-four authorization matrix.",
+                "Analyze authorized test accounts and synced Dual-Actor sessions against discovered endpoints. Return JSON.",
+                json.dumps(
+                    {
+                        "authorized_test_accounts": eng_accounts,
+                        "synced_actors": actors_present,
+                        "discovered_endpoint_count": len(discovered_endpoints),
+                        "sample_endpoints": discovered_endpoints[:20],
+                    }
+                ),
                 stage_configs,
             )
 
-            # 4. STEP1_WAVE_HUNT (Parallel Disjoint Wave Hunters)
+            # 4. STEP1_WAVE_HUNT: parallel wave hunters strictly over REAL discovered routes
             await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_WAVE_HUNT, "Auth matrix ready")
-            hypotheses = await self._run_parallel_wave(runtime, stage_configs, step_delay_seconds)
+            await self._transition(runtime, OrchestratorState.STEP1_WAVE_HUNT, "Auth map ready")
+            candidates = await self._run_parallel_wave(
+                runtime=runtime,
+                engagement_slug=eng_slug,
+                target_url=eng_target_url,
+                workspace_path=eng_workspace,
+                stage_configs=stage_configs,
+                tools=available_tools,
+                actor_env=actor_env,
+                step_delay=step_delay_seconds,
+            )
 
-            # 5. STEP2_REPLAY_VERIFY (Strict separation: fresh Replay Validator context)
-            await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP2_REPLAY_VERIFY, "Wave hypotheses queued")
-            replayed = await self._run_replay_validation(runtime, hypotheses, stage_configs)
+            # 5. STEP2_REPLAY_VERIFY & 6. STEP2_CRITIC_GATE: strictly on real Step 1 candidates
+            verified_count = 0
+            if candidates:
+                await self._check_control(runtime, step_delay_seconds)
+                await self._transition(
+                    runtime,
+                    OrchestratorState.STEP2_REPLAY_VERIFY,
+                    f"{len(candidates)} grounded hypothesis candidate(s) queued for independent replay",
+                )
+                replayed = await self._run_replay_validation(
+                    runtime=runtime,
+                    engagement_slug=eng_slug,
+                    workspace_path=eng_workspace,
+                    candidates=candidates,
+                    stage_configs=stage_configs,
+                    tools=available_tools,
+                    actor_env=actor_env,
+                )
 
-            # 6. STEP2_CRITIC_GATE (Strict separation: Critic sees only claim + hunt OBS + replay OBS)
-            await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP2_CRITIC_GATE, "Replay observations recorded")
-            verified_count = await self._run_critic_gate(runtime, replayed, stage_configs)
+                await self._check_control(runtime, step_delay_seconds)
+                await self._transition(
+                    runtime,
+                    OrchestratorState.STEP2_CRITIC_GATE,
+                    f"{len(replayed)} replayed observation(s) ready for Critic gate",
+                )
+                verified_count = await self._run_critic_gate(
+                    runtime=runtime,
+                    replayed=replayed,
+                    stage_configs=stage_configs,
+                )
 
             # 7. REPORTING
             await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.REPORTING, f"{verified_count} finding(s) passed Critic")
-            await self._invoke_stage_llm(
+            await self._transition(
                 runtime,
-                "reporter",
-                "Compile verified findings into triager-ready security assessment reports.",
-                f"Generate final summary for {verified_count} verified finding(s).",
-                stage_configs,
+                OrchestratorState.REPORTING,
+                f"{verified_count} verified finding(s) passed Replay + Critic",
             )
+            if verified_count > 0:
+                await self._invoke_stage_llm(
+                    runtime,
+                    "reporter",
+                    "Summarize verified findings concisely for security triage.",
+                    json.dumps({"engagement_id": runtime.engagement_id, "verified_findings": verified_count}),
+                    stage_configs,
+                )
 
             # 8. COMPLETED
             await self._check_control(runtime, step_delay_seconds)
@@ -507,7 +745,11 @@ class TwoStepOrchestrator:
             await self.bus.publish(
                 runtime.engagement_id,
                 "telemetry",
-                {"status": "completed", "verified_findings": verified_count},
+                {
+                    "status": "completed",
+                    "verified_findings": verified_count,
+                    "discovered_endpoints": len(discovered_endpoints),
+                },
                 run_id=runtime.run_id,
             )
 
@@ -519,27 +761,236 @@ class TwoStepOrchestrator:
                 {"message": str(exc)},
                 run_id=runtime.run_id,
             )
+        except ProviderNotConfiguredError as exc:
+            await self._mark_failed(runtime, str(exc))
         except asyncio.CancelledError:
             if not runtime.killed:
                 await self._mark_failed(runtime, "Run cancelled")
         except Exception as exc:
             await self._mark_failed(runtime, str(exc))
 
+    async def _run_real_recon(
+        self,
+        runtime: RunRuntime,
+        engagement_slug: str,
+        target_url: str,
+        in_scope: List[str],
+        workspace_path: str,
+        tools: Dict[str, Any],
+        stage_configs: Dict[str, StageRoutingConfig],
+    ) -> List[Dict[str, str]]:
+        allowed_hosts: Set[str] = set()
+        for entry in in_scope:
+            cleaned = entry.strip().lower().lstrip("*.")
+            if "://" in cleaned:
+                cleaned = urlparse(cleaned).netloc.lower()
+            if cleaned:
+                allowed_hosts.add(cleaned)
+        if target_url:
+            t_host = urlparse(target_url).netloc.lower()
+            if t_host:
+                allowed_hosts.add(t_host)
+
+        discovered: List[Dict[str, str]] = []
+        primary_url = target_url or (f"https://{next(iter(allowed_hosts))}" if allowed_hosts else "")
+
+        if primary_url:
+            # 1. httpx probe
+            if tools.get("httpx"):
+                res = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["httpx", "-silent", "-u", primary_url],
+                    timeout_seconds=60,
+                )
+                discovered.extend(
+                    self._extract_endpoints_from_output(res.get("stdout", ""), "httpx", allowed_hosts)
+                )
+
+            # 2. subfinder for root domain (skip localhost/IP)
+            root_host = urlparse(primary_url).hostname or ""
+            if tools.get("subfinder") and root_host and not root_host.replace(".", "").isdigit() and root_host != "localhost":
+                await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["subfinder", "-silent", "-d", root_host],
+                    timeout_seconds=60,
+                )
+
+            # 3. katana crawl
+            if tools.get("katana"):
+                res = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["katana", "-silent", "-d", "2", "-u", primary_url],
+                    timeout_seconds=90,
+                )
+                discovered.extend(
+                    self._extract_endpoints_from_output(res.get("stdout", ""), "katana", allowed_hosts)
+                )
+
+            # 4. VerumX8 surface discovery
+            if tools.get("verumx8"):
+                res = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["python3", "/opt/verumx8/scripts/discover_surface.py", "--target", primary_url],
+                    timeout_seconds=90,
+                )
+                discovered.extend(
+                    self._extract_endpoints_from_output(res.get("stdout", ""), "verumx8-discover", allowed_hosts)
+                )
+
+            # 5. OxSpaSidecar SPA route extraction
+            if tools.get("oxspa_sidecar"):
+                res = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "recon",
+                    ["python3", "/opt/oxburp/OxSpaSidecar.py", "--url", primary_url],
+                    timeout_seconds=90,
+                )
+                discovered.extend(
+                    self._extract_endpoints_from_output(res.get("stdout", ""), "oxspa", allowed_hosts)
+                )
+
+        # Sync real discovered surface into workspace & DB
+        from integrations.verumx_sync import verumx_syncer
+
+        mapped, deep, unknown = 0, 0, 0
+        if workspace_path:
+            ws_path = Path(workspace_path)
+            if ws_path.exists():
+                if discovered:
+                    verumx_syncer.append_surface_endpoints(ws_path, discovered)
+                snap = verumx_syncer.sync_workspace_snapshot(ws_path)
+                cov = snap["coverage"]
+                mapped = int(cov["mapped"])
+                deep = int(cov["deep"])
+                unknown = int(cov["unknown"])
+                # Combine workspace endpoints with newly parsed endpoints
+                for row in cov.get("rows", []):
+                    parts = row.get("node", "").split(" ", 1)
+                    if len(parts) == 2:
+                        discovered.append({"method": parts[0], "path": parts[1], "source": row.get("feeds", "coverage")})
+
+        async with db_manager.session() as db:
+            eng = await db.get(Engagement, runtime.engagement_id)
+            if eng:
+                eng.coverage_mapped = mapped
+                eng.coverage_deep = deep
+                eng.coverage_unknown = unknown
+                await db.commit()
+
+        await self.bus.publish(
+            runtime.engagement_id,
+            "coverage_update",
+            {"mapped": mapped, "deep": deep, "unknown": unknown},
+            run_id=runtime.run_id,
+        )
+
+        await self._invoke_stage_llm(
+            runtime,
+            "recon",
+            "Summarize real reconnaissance findings from sandbox tool output. Never invent endpoints.",
+            json.dumps(
+                {
+                    "primary_url": primary_url,
+                    "mapped": mapped,
+                    "unknown": unknown,
+                    "endpoints": discovered[:30],
+                }
+            ),
+            stage_configs,
+        )
+        return discovered
+
+    async def _collect_real_surface_slices(
+        self, engagement_id: str, workspace_path: str
+    ) -> List[Tuple[str, str]]:
+        """Gather disjoint (path, hunt_kind) slices strictly from real workspace coverage, hunt-state, and TrafficEvents."""
+        from integrations.verumx_sync import verumx_syncer
+
+        paths: List[str] = []
+        seen_paths: Set[str] = set()
+
+        if workspace_path and Path(workspace_path).exists():
+            snap = verumx_syncer.sync_workspace_snapshot(Path(workspace_path))
+            for row in snap["coverage"].get("rows", []):
+                node = row.get("node", "")
+                path = node.split(" ", 1)[1] if " " in node else node
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    paths.append(path)
+            for ep in snap["hunt_state"].get("endpoints", []):
+                path = ep.get("path", "")
+                if path and path not in seen_paths:
+                    seen_paths.add(path)
+                    paths.append(path)
+
+        async with db_manager.session() as db:
+            events = (
+                await db.execute(
+                    select(TrafficEvent)
+                    .where(
+                        TrafficEvent.engagement_id == engagement_id,
+                        TrafficEvent.blocked.is_(False),
+                    )
+                    .order_by(TrafficEvent.created_at.desc())
+                    .limit(100)
+                )
+            ).scalars().all()
+            for ev in events:
+                if ev.path and ev.path not in seen_paths:
+                    seen_paths.add(ev.path)
+                    paths.append(ev.path)
+
+        slices: List[Tuple[str, str]] = []
+        for path in paths[:12]:
+            low = path.lower()
+            if "graphql" in low:
+                kind = "gql-field"
+            elif any(tok in low for tok in ("export", "report", "download", "tenant")):
+                kind = "tenant-escape"
+            elif any(tok in low for tok in ("profile", "settings", "role", "user")):
+                kind = "mass-assign"
+            else:
+                kind = "identity-four"
+            slices.append((path, kind))
+        return slices
+
     async def _run_parallel_wave(
         self,
         runtime: RunRuntime,
+        engagement_slug: str,
+        target_url: str,
+        workspace_path: str,
         stage_configs: Dict[str, StageRoutingConfig],
+        tools: Dict[str, Any],
+        actor_env: Dict[str, str],
         step_delay: float,
     ) -> List[Dict[str, Any]]:
-        slices = [
-            ("/api/v1/orders/{id}", "identity-four"),
-            ("/api/v1/profile/settings", "mass-assign"),
-            ("/api/v1/export/report", "tenant-escape"),
-        ]
-        sem = asyncio.Semaphore(max(1, runtime.max_parallel_hunters))
-        results: List[Dict[str, Any]] = []
+        slices = await self._collect_real_surface_slices(runtime.engagement_id, workspace_path)
+        if not slices:
+            await self.bus.publish(
+                runtime.engagement_id,
+                "agent_thought",
+                {
+                    "stage_role": "wave_hunter",
+                    "thought": "No discovered endpoints in workspace or traffic history; 0 wave jobs queued.",
+                },
+                run_id=runtime.run_id,
+            )
+            return []
 
-        async def _worker(idx: int, target_path: str, kind: str) -> Dict[str, Any]:
+        sem = asyncio.Semaphore(max(1, runtime.max_parallel_hunters))
+        candidates: List[Dict[str, Any]] = []
+
+        async def _worker(idx: int, target_path: str, kind: str) -> Optional[Dict[str, Any]]:
             async with sem:
                 await self._check_control(runtime, step_delay)
                 worker_name = f"wave-hunter-{idx + 1}"
@@ -573,28 +1024,125 @@ class TwoStepOrchestrator:
                     run_id=runtime.run_id,
                 )
 
-                llm_res = await self._invoke_stage_llm(
+                full_endpoint = (
+                    target_path
+                    if target_path.startswith("http")
+                    else f"{target_url.rstrip('/')}/{target_path.lstrip('/')}"
+                    if target_url
+                    else target_path
+                )
+
+                # Step A: Ask Wave Hunter LLM to choose a real sandbox command for this slice
+                plan_res = await self._invoke_stage_llm(
                     runtime,
                     "wave_hunter",
-                    "Bounded Step 1 Wave Hunter. Produce hypothesis observations only; never mark verified.",
-                    f"Analyze disjoint slice ({target_path}, {kind}) under active objective: {runtime.active_objective}",
+                    (
+                        "You are a bounded VerumX8 Step 1 Wave Hunter. Respond ONLY in JSON: "
+                        '{"tool_argv": ["..."], "rationale": "..."} choosing a safe in-scope sandbox tool '
+                        "(curl or /opt/verumx8/scripts/*). Never fabricate results."
+                    ),
+                    json.dumps(
+                        {
+                            "worker": worker_name,
+                            "endpoint": full_endpoint,
+                            "target_path": target_path,
+                            "hunt_kind": kind,
+                            "available_tools": tools,
+                            "active_objective": runtime.active_objective,
+                        }
+                    ),
                     stage_configs,
                 )
-                hunt_obs_id = f"OBS-HUNT-{uuid.uuid4().hex[:8].upper()}"
+
+                plan_json = plan_res.get("parsed") or {}
+                tool_argv = plan_json.get("tool_argv")
+                if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
+                    tool_argv = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
+
+                tool_out = await self._run_sandbox_tool(
+                    runtime,
+                    engagement_slug,
+                    "wave_hunter",
+                    tool_argv,
+                    timeout_seconds=60,
+                    env_overrides=actor_env,
+                )
+
+                # Step B: Feed REAL sandbox tool output back to LLM to decide if a grounded candidate exists
+                eval_res = await self._invoke_stage_llm(
+                    runtime,
+                    "wave_hunter",
+                    (
+                        "Evaluate ONLY the actual sandbox tool output below. Do NOT fabricate findings. "
+                        'Respond ONLY in JSON: {"has_candidate": true|false, "summary": "...", "candidate": {...}|null}. '
+                        "If no clear vulnerability evidence appears in stdout/stderr, set has_candidate=false."
+                    ),
+                    json.dumps(
+                        {
+                            "endpoint": full_endpoint,
+                            "hunt_kind": kind,
+                            "command": tool_argv,
+                            "exit_code": tool_out.get("exit_code"),
+                            "blocked": tool_out.get("blocked", False),
+                            "stdout": str(tool_out.get("stdout", ""))[:4000],
+                            "stderr": str(tool_out.get("stderr", ""))[:1000],
+                        }
+                    ),
+                    stage_configs,
+                )
+
+                eval_json = eval_res.get("parsed") or {}
+                has_candidate = bool(eval_json.get("has_candidate")) and not bool(tool_out.get("blocked"))
+                cand_obj = eval_json.get("candidate") if isinstance(eval_json.get("candidate"), dict) else None
+                summary = str(eval_json.get("summary") or eval_res.get("content", ""))[:400]
+                total_tokens = int(plan_res["tokens"]) + int(eval_res["tokens"])
+                total_cost = round(float(plan_res["cost_usd"]) + float(eval_res["cost_usd"]), 6)
+
+                candidate_result: Optional[Dict[str, Any]] = None
+                hunt_obs_id = ""
+                if has_candidate and cand_obj:
+                    hunt_obs_id = f"OBS-HUNT-{uuid.uuid4().hex[:8].upper()}"
+                    await self._record_observation(
+                        runtime=runtime,
+                        engagement_slug=engagement_slug,
+                        workspace_path=workspace_path,
+                        role="hunt",
+                        obs_id=hunt_obs_id,
+                        payload={
+                            "endpoint": full_endpoint,
+                            "hunt_kind": kind,
+                            "command": tool_argv,
+                            "exit_code": tool_out.get("exit_code"),
+                            "stdout_excerpt": str(tool_out.get("stdout", ""))[:1500],
+                        },
+                        has_verumx8=bool(tools.get("verumx8")),
+                    )
+                    candidate_result = {
+                        "target_path": target_path,
+                        "endpoint": cand_obj.get("endpoint") or full_endpoint,
+                        "http_method": str(cand_obj.get("http_method") or "GET").upper(),
+                        "hunt_kind": kind,
+                        "hunt_observation_id": hunt_obs_id,
+                        "hunt_stdout": str(tool_out.get("stdout", ""))[:2000],
+                        "candidate": cand_obj,
+                    }
 
                 async with db_manager.session() as db:
                     job = await db.get(WaveJob, job_id)
                     if job:
                         job.status = "COMPLETED"
-                        job.attempts = 8
-                        job.provider = llm_res["provider"]
-                        job.model_name = llm_res["model_name"]
-                        job.tokens_used = llm_res["tokens"]
-                        job.cost_usd = llm_res["cost_usd"]
-                        job.summary = llm_res["content"][:400]
+                        job.attempts = 1
+                        job.provider = eval_res["provider"]
+                        job.model_name = eval_res["model_name"]
+                        job.tokens_used = total_tokens
+                        job.cost_usd = total_cost
+                        job.summary = summary
                         job.result_payload = {
+                            "command": tool_argv,
+                            "exit_code": tool_out.get("exit_code"),
+                            "blocked": tool_out.get("blocked", False),
                             "hunt_observation_id": hunt_obs_id,
-                            "injected_objectives": llm_res["injected_objectives"],
+                            "has_candidate": bool(candidate_result),
                         }
                         job.completed_at = datetime.now(timezone.utc)
                     eng = await db.get(Engagement, runtime.engagement_id)
@@ -611,54 +1159,119 @@ class TwoStepOrchestrator:
                         "target_path": target_path,
                         "hunt_kind": kind,
                         "status": "COMPLETED",
-                        "hunt_observation_id": hunt_obs_id,
+                        "hunt_observation_id": hunt_obs_id or None,
                     },
                     run_id=runtime.run_id,
                 )
-                return {
-                    "target_path": target_path,
-                    "hunt_kind": kind,
-                    "hunt_observation_id": hunt_obs_id,
-                    "summary": llm_res["content"],
-                }
+                return candidate_result
 
         tasks = [asyncio.create_task(_worker(i, p, k)) for i, (p, k) in enumerate(slices)]
         runtime.worker_tasks.update(tasks)
         try:
             gathered = await asyncio.gather(*tasks)
-            results.extend(gathered)
+            for item in gathered:
+                if item is not None:
+                    candidates.append(item)
         finally:
             for t in tasks:
                 runtime.worker_tasks.discard(t)
-        return results
+        return candidates
 
     async def _run_replay_validation(
         self,
         runtime: RunRuntime,
-        hypotheses: List[Dict[str, Any]],
+        engagement_slug: str,
+        workspace_path: str,
+        candidates: List[Dict[str, Any]],
         stage_configs: Dict[str, StageRoutingConfig],
+        tools: Dict[str, Any],
+        actor_env: Dict[str, str],
     ) -> List[Dict[str, Any]]:
-        validated: List[Dict[str, Any]] = []
-        if not hypotheses:
-            return validated
-        # Replay the highest-EV candidate in fresh context (does not receive hunter prose)
-        candidate = hypotheses[0]
-        res = await self._invoke_stage_llm(
-            runtime,
-            "replay_validator",
-            "Independent Step 2 Replay Validator. Verify observation in a clean room with authorized test actors.",
-            f"Independently replay {candidate['target_path']} ({candidate['hunt_kind']}) ref={candidate['hunt_observation_id']}",
-            stage_configs,
-        )
-        replay_obs_id = f"OBS-REPLAY-{uuid.uuid4().hex[:8].upper()}"
-        validated.append(
-            {
-                **candidate,
-                "replay_observation_id": replay_obs_id,
-                "replay_summary": res["content"],
-            }
-        )
-        return validated
+        replayed: List[Dict[str, Any]] = []
+        for item in candidates:
+            await self._check_control(runtime, 0.0)
+            cand = item["candidate"]
+            # Clean-room context: Replay Validator sees structured target + hunt OBS ID, never Hunter essay
+            plan_res = await self._invoke_stage_llm(
+                runtime,
+                "replay_validator",
+                (
+                    "Independent Step 2 Replay Validator. Respond ONLY in JSON: "
+                    '{"replay_argv": ["..."], "expected_signal": "..."} '
+                    "to independently verify the observation via verumx-runner."
+                ),
+                json.dumps(
+                    {
+                        "endpoint": item["endpoint"],
+                        "http_method": item["http_method"],
+                        "vulnerability_class": cand.get("vulnerability_class", ""),
+                        "hunt_observation_id": item["hunt_observation_id"],
+                    }
+                ),
+                stage_configs,
+            )
+            pjson = plan_res.get("parsed") or {}
+            replay_argv = pjson.get("replay_argv")
+            if not isinstance(replay_argv, list) or not all(isinstance(a, str) and a for a in replay_argv):
+                replay_argv = ["curl", "-i", "-sS", "-m", "15", "-X", item["http_method"], item["endpoint"]]
+
+            replay_out = await self._run_sandbox_tool(
+                runtime,
+                engagement_slug,
+                "replay_validator",
+                replay_argv,
+                timeout_seconds=60,
+                env_overrides=actor_env,
+            )
+
+            eval_res = await self._invoke_stage_llm(
+                runtime,
+                "replay_validator",
+                (
+                    "Determine strictly from the real replay output whether the claim reproduced. "
+                    'Respond ONLY in JSON: {"reproduced": true|false, "summary": "...", "observed_response": {"status_code": 200, "headers": {}, "body": "..."}}'
+                ),
+                json.dumps(
+                    {
+                        "endpoint": item["endpoint"],
+                        "command": replay_argv,
+                        "exit_code": replay_out.get("exit_code"),
+                        "blocked": replay_out.get("blocked", False),
+                        "stdout": str(replay_out.get("stdout", ""))[:4000],
+                        "stderr": str(replay_out.get("stderr", ""))[:1000],
+                    }
+                ),
+                stage_configs,
+            )
+            ejson = eval_res.get("parsed") or {}
+            if bool(ejson.get("reproduced")) and not bool(replay_out.get("blocked")):
+                replay_obs_id = f"OBS-REPLAY-{uuid.uuid4().hex[:8].upper()}"
+                await self._record_observation(
+                    runtime=runtime,
+                    engagement_slug=engagement_slug,
+                    workspace_path=workspace_path,
+                    role="replay",
+                    obs_id=replay_obs_id,
+                    payload={
+                        "endpoint": item["endpoint"],
+                        "hunt_observation_id": item["hunt_observation_id"],
+                        "command": replay_argv,
+                        "exit_code": replay_out.get("exit_code"),
+                        "stdout_excerpt": str(replay_out.get("stdout", ""))[:1500],
+                    },
+                    has_verumx8=bool(tools.get("verumx8")),
+                )
+                replayed.append(
+                    {
+                        **item,
+                        "replay_observation_id": replay_obs_id,
+                        "replay_stdout": str(replay_out.get("stdout", ""))[:2000],
+                        "replay_command": replay_argv,
+                        "replay_summary": str(ejson.get("summary") or eval_res.get("content", "")),
+                        "observed_response": ejson.get("observed_response") if isinstance(ejson.get("observed_response"), dict) else {},
+                    }
+                )
+        return replayed
 
     async def _run_critic_gate(
         self,
@@ -668,77 +1281,88 @@ class TwoStepOrchestrator:
     ) -> int:
         verified_count = 0
         for item in replayed:
+            await self._check_control(runtime, 0.0)
+            cand = item["candidate"]
             critic_res = await self._invoke_stage_llm(
                 runtime,
                 "critic",
-                "Independent Critic Gate. Evaluate claim strictly from hunt_observation_id and replay_observation_id.",
+                (
+                    "Independent Critic Gate. Audit claim strictly from real hunt + replay observations. "
+                    'Respond ONLY in JSON: {"verdict": "SURVIVES"|"REJECTED", "rationale": "..."}'
+                ),
                 json.dumps(
                     {
-                        "endpoint": item["target_path"],
-                        "kind": item["hunt_kind"],
+                        "title": cand.get("title", ""),
+                        "vulnerability_class": cand.get("vulnerability_class", ""),
+                        "endpoint": item["endpoint"],
                         "hunt_observation_id": item["hunt_observation_id"],
+                        "hunt_output_excerpt": item.get("hunt_stdout", "")[:1500],
                         "replay_observation_id": item["replay_observation_id"],
+                        "replay_output_excerpt": item.get("replay_stdout", "")[:1500],
                     }
                 ),
                 stage_configs,
             )
-            verdict = "SURVIVES" if "SURVIVES" in critic_res["content"].upper() else "REJECTED"
+            cjson = critic_res.get("parsed") or {}
+            verdict = str(cjson.get("verdict") or "REJECTED").strip().upper()
+            if verdict not in {"SURVIVES", "REJECTED"}:
+                verdict = "REJECTED"
+
             allowed, gate_reason = promote_finding_gate(
                 item["hunt_observation_id"],
                 item["replay_observation_id"],
                 verdict,
             )
 
+            actor_a_req = cand.get("actor_a_request") if isinstance(cand.get("actor_a_request"), dict) else {}
+            actor_a_resp = cand.get("actor_a_response") if isinstance(cand.get("actor_a_response"), dict) else {}
+            actor_b_req = cand.get("actor_b_request") if isinstance(cand.get("actor_b_request"), dict) else {
+                "method": item["http_method"],
+                "url": item["endpoint"],
+                "headers": {},
+                "body": "",
+            }
+            actor_b_resp = (
+                cand.get("actor_b_response")
+                if isinstance(cand.get("actor_b_response"), dict) and cand.get("actor_b_response")
+                else item.get("observed_response") or {"status_code": 200, "headers": {}, "body": item.get("replay_stdout", "")[:1000]}
+            )
+
+            title = str(cand.get("title") or f"Verified Issue on {item['target_path']}")[:300]
+            severity = str(cand.get("severity") or "medium").lower()
+            if severity not in {"critical", "high", "medium", "low", "info"}:
+                severity = "medium"
+
             async with db_manager.session() as db:
-                eng = await db.get(Engagement, runtime.engagement_id)
-                base_url = (eng.target_url if eng and eng.target_url else "https://target.local").rstrip("/")
                 finding = Finding(
                     organization_id=runtime.organization_id,
                     engagement_id=runtime.engagement_id,
                     run_id=runtime.run_id,
-                    title=f"Cross-Actor Object Access on {item['target_path']}",
-                    vulnerability_class="Broken Object Level Authorization (BOLA / IDOR)",
-                    cwe_id="CWE-639",
-                    severity="high",
-                    cvss_score=7.5,
-                    cvss_vector="CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N",
+                    title=title,
+                    vulnerability_class=str(cand.get("vulnerability_class") or "Security Misconfiguration"),
+                    cwe_id=str(cand.get("cwe_id") or "CWE-200"),
+                    severity=severity,
+                    cvss_score=float(cand.get("cvss_score") or 5.0),
+                    cvss_vector=str(cand.get("cvss_vector") or "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N"),
                     status="verified" if allowed else "rejected",
                     critic_verdict=verdict,
                     hunt_observation_id=item["hunt_observation_id"],
                     replay_observation_id=item["replay_observation_id"],
-                    endpoint=f"{base_url}{item['target_path']}",
-                    http_method="GET",
-                    description="Authorized Actor B was able to retrieve Actor A's resource identifier during dual-actor authorization verification.",
-                    impact="An authenticated low-privilege user can read resources belonging to another tenant or user.",
-                    remediation="Enforce server-side object ownership checks bound to the authenticated session subject on every object lookup.",
-                    reproduction_steps=[
-                        f"Authenticate as authorized test account Actor A and record object ID on {item['target_path']}.",
-                        "Authenticate as authorized test account Actor B and request the same object ID.",
-                        "Observe HTTP 200 containing Actor A's object metadata despite distinct subject context.",
-                    ],
-                    actor_a_request={
-                        "method": "GET",
-                        "url": f"{base_url}{item['target_path'].replace('{id}', '101')}",
-                        "headers": {"Authorization": "Bearer <ACTOR_A_TOKEN>", "Accept": "application/json"},
-                        "body": "",
+                    endpoint=item["endpoint"],
+                    http_method=item["http_method"],
+                    description=str(cand.get("description") or ""),
+                    impact=str(cand.get("impact") or ""),
+                    remediation=str(cand.get("remediation") or ""),
+                    reproduction_steps=list(cand.get("reproduction_steps") or []),
+                    actor_a_request=actor_a_req,
+                    actor_a_response=actor_a_resp,
+                    actor_b_request=actor_b_req,
+                    actor_b_response=actor_b_resp,
+                    evidence_metadata={
+                        "gate_result": gate_reason,
+                        "critic_rationale": str(cjson.get("rationale") or ""),
+                        "replay_command": item.get("replay_command", []),
                     },
-                    actor_a_response={
-                        "status_code": 200,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": '{"id": 101, "owner": "alice@test.local", "status": "active"}',
-                    },
-                    actor_b_request={
-                        "method": "GET",
-                        "url": f"{base_url}{item['target_path'].replace('{id}', '101')}",
-                        "headers": {"Authorization": "Bearer <ACTOR_B_TOKEN>", "Accept": "application/json"},
-                        "body": "",
-                    },
-                    actor_b_response={
-                        "status_code": 200,
-                        "headers": {"Content-Type": "application/json"},
-                        "body": '{"id": 101, "owner": "alice@test.local", "status": "active"}',
-                    },
-                    evidence_metadata={"gate_result": gate_reason},
                 )
                 db.add(finding)
                 await db.commit()
@@ -752,8 +1376,8 @@ class TwoStepOrchestrator:
                     "finding_verified",
                     {
                         "finding_id": finding_id,
-                        "title": f"Cross-Actor Object Access on {item['target_path']}",
-                        "severity": "high",
+                        "title": title,
+                        "severity": severity,
                         "hunt_observation_id": item["hunt_observation_id"],
                         "replay_observation_id": item["replay_observation_id"],
                         "critic_verdict": verdict,
@@ -926,7 +1550,7 @@ class TwoStepOrchestrator:
     async def kill_engagement(
         self, engagement_id: str, organization_id: str, reason: str = "Emergency Kill-Switch activated"
     ) -> Dict[str, Any]:
-        """Instant Emergency Kill-Switch: terminates workers, notifies Safety Proxy /kill/{id}, sets KILLED."""
+        """Instant Emergency Kill-Switch: cancels workers, kills Safety Proxy & Sandbox subprocesses, sets KILLED."""
         runtime = self._runtimes.get(engagement_id)
         cancelled_workers = 0
         if runtime is not None:
@@ -940,12 +1564,17 @@ class TwoStepOrchestrator:
                 runtime.task.cancel()
             runtime.state = OrchestratorState.KILLED
 
-        proxy_result: Dict[str, Any] = {"ok": False, "skipped": True}
-        if self._kill_proxy_callback is not None:
-            try:
-                proxy_result = await self._kill_proxy_callback(engagement_id)
-            except Exception as exc:
-                proxy_result = {"ok": False, "error": str(exc)}
+        proxy_cb = self._kill_proxy_callback or self.proxy_client.kill
+        try:
+            proxy_result = await proxy_cb(engagement_id)
+        except Exception as exc:
+            proxy_result = {"ok": False, "error": str(exc)}
+
+        sandbox_cb = self._kill_sandbox_callback or self.sandbox.kill
+        try:
+            sandbox_result = await sandbox_cb(engagement_id)
+        except Exception as exc:
+            sandbox_result = {"ok": False, "error": str(exc)}
 
         async with db_manager.session() as db:
             eng = await db.get(Engagement, engagement_id)
@@ -968,6 +1597,7 @@ class TwoStepOrchestrator:
                     details={
                         "cancelled_workers": cancelled_workers,
                         "proxy_kill_result": proxy_result,
+                        "sandbox_kill_result": sandbox_result,
                     },
                 )
             )
@@ -981,6 +1611,7 @@ class TwoStepOrchestrator:
                 "reason": reason,
                 "cancelled_workers": cancelled_workers,
                 "proxy_kill_result": proxy_result,
+                "sandbox_kill_result": sandbox_result,
             },
             run_id=runtime.run_id if runtime else None,
         )
@@ -989,6 +1620,7 @@ class TwoStepOrchestrator:
             "state": OrchestratorState.KILLED.value,
             "cancelled_workers": cancelled_workers,
             "proxy_kill_result": proxy_result,
+            "sandbox_kill_result": sandbox_result,
         }
 
     async def _mark_failed(self, runtime: RunRuntime, error_message: str) -> None:
@@ -1002,6 +1634,16 @@ class TwoStepOrchestrator:
                 run.ended_at = datetime.now(timezone.utc)
             if eng:
                 eng.status = OrchestratorState.FAILED.value
+            db.add(
+                AuditLog(
+                    organization_id=runtime.organization_id,
+                    engagement_id=runtime.engagement_id,
+                    action="orchestrator.failed",
+                    severity="error",
+                    message=error_message,
+                    details={"run_id": runtime.run_id},
+                )
+            )
             await db.commit()
         await self.bus.publish(
             runtime.engagement_id,

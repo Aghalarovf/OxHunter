@@ -10,6 +10,7 @@ from core.config import get_settings
 from core.db import db_manager
 from core.security import bootstrap_dev_account
 from integrations.safety_proxy import safety_proxy_client
+from integrations.sandbox_client import sandbox_client
 from orchestrator.state_machine import orchestrator
 from routers import auth, dashboard, engagements, sessions, settings, vault, ws
 
@@ -20,6 +21,7 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     async with db_manager.session() as db:
         await bootstrap_dev_account(db)
     orchestrator.set_kill_proxy_callback(safety_proxy_client.kill)
+    orchestrator.set_kill_sandbox_callback(sandbox_client.kill)
     yield
     await db_manager.dispose()
 

@@ -189,19 +189,17 @@ Validate OxHunter end-to-end safely against local intentionally vulnerable targe
 
 ---
 
-## Building & Testing the Hardened Sandbox (`verumx-runner`)
+## Hardened Sandbox Executor (`verumx-runner`)
 
-Build the isolated sandbox image (using the `sandbox` Compose profile):
+`verumx-runner` starts automatically with `docker compose up -d` and runs a lightweight internal executor HTTP server (`executor_server.py`) on `verumx-runner:9000` over `oxhunter_sandbox_net` (`internal: true`, zero host ports exposed, zero `docker.sock` required, authenticated via `X-OxHunter-Sandbox-Token`).
 
-```bash
-docker compose --profile sandbox build verumx-runner
-```
+Every tool invocation from the Control Plane (`POST http://verumx-runner:9000/exec`) is routed strictly through `tool_wrapper.py` with forced `VERUMX8_PROXY=http://safety-proxy:8888`, and emergency kill-switch calls (`POST /kill/{engagement_id}`) send `SIGKILL` directly to active subprocess groups for that engagement.
 
-Verify tools and forced proxy egress inside the isolated `oxhunter_sandbox_net`:
+Verify tools and forced proxy egress directly inside the isolated container:
 
 ```bash
-docker compose --profile sandbox run --rm verumx-runner check-tools
-docker compose --profile sandbox run --rm verumx-runner ox-run --dry-run -- subfinder -d example.com
+docker compose run --rm verumx-runner check-tools
+docker compose run --rm verumx-runner ox-run --dry-run -- subfinder -d example.com
 ```
 
 ---

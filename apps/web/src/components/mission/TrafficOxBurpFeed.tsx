@@ -55,6 +55,11 @@ export function TrafficOxBurpFeed({
           </div>
         </div>
 
+        {visibleTraffic.length === 0 ? (
+          <div className="p-10 text-center text-xs font-mono text-slate-500">
+            {t("mission.trafficEmpty")}
+          </div>
+        ) : (
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
@@ -125,6 +130,7 @@ export function TrafficOxBurpFeed({
             </tbody>
           </table>
         </div>
+        )}
       </div>
 
       {/* OxBurp JS-Files Panel */}
@@ -140,7 +146,12 @@ export function TrafficOxBurpFeed({
         </div>
 
         <div className="p-4 space-y-3 flex-1">
-          {jsFiles.map((entry) => (
+          {jsFiles.length === 0 ? (
+            <div className="h-full min-h-[140px] rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-4 text-center text-xs font-mono text-slate-500">
+              {t("mission.oxburpJsEmpty")}
+            </div>
+          ) : (
+            jsFiles.map((entry) => (
             <div
               key={entry.id}
               className="p-3.5 rounded-lg bg-obsidian-root border border-obsidian-border space-y-2.5"
@@ -184,7 +195,8 @@ export function TrafficOxBurpFeed({
                 </div>
               </div>
             </div>
-          ))}
+          ))
+          )}
         </div>
       </div>
     </div>

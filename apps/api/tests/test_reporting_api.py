@@ -168,14 +168,70 @@ def test_all_four_export_formats_and_dashboard_graph_endpoints(
     # Dashboard summary, Attack Surface Graph, and Settings bridge status
     dash = client.get("/api/v1/dashboard/summary", headers=auth_headers)
     assert dash.status_code == 200
-    assert dash.json()["kpis"]["verified_findings"] == 1
-    assert dash.json()["severity_breakdown"]["high"] == 1
+    djson = dash.json()
+    assert djson["kpis"]["verified_findings"] == 1
+    assert djson["kpis"]["running_waves"] == 0
+    assert djson["severity_breakdown"]["high"] == 1
+    assert isinstance(djson["telemetry_series"], list)
+    eng_row = next(e for e in djson["engagements"] if e["id"] == eng_id)
+    assert eng_row["high_count"] == 1
+    assert eng_row["critical_count"] == 0
+    assert eng_row["active_waves"] == 0
+    assert eng_row["blocked_events"] == 0
+    assert eng_row["live_rps"] == 0.0
+
+    # Ingest real traffic (including 1 blocked event) and confirm real telemetry_series + blocked_events update
+    ox = client.post(
+        f"/api/v1/engagements/{eng_id}/ingest/oxburp",
+        headers=auth_headers,
+        json={
+            "entries": [
+                {
+                    "request_id": "t1",
+                    "request": {"method": "GET", "url": "http://localhost:3001/rest/basket/1"},
+                    "response": {"status_code": 200, "headers": {"content-type": "application/json"}},
+                },
+                {
+                    "request_id": "t2",
+                    "request": {"method": "POST", "url": "http://localhost:3001/rest/user/login"},
+                    "response": {
+                        "status_code": 403,
+                        "headers": {"X-OxHunter-Block-Reason": "unauthorized-identity-bruteforce"},
+                    },
+                },
+            ]
+        },
+    )
+    assert ox.status_code == 200
+
+    dash2 = client.get("/api/v1/dashboard/summary", headers=auth_headers).json()
+    assert dash2["kpis"]["blocked_guardrail_events"] == 1
+    assert len(dash2["telemetry_series"]) >= 1
+    assert dash2["telemetry_series"][-1]["requests"] == 2
+    assert dash2["telemetry_series"][-1]["blocked"] == 1
+    eng_row2 = next(e for e in dash2["engagements"] if e["id"] == eng_id)
+    assert eng_row2["blocked_events"] == 1
 
     graph = client.get(f"/api/v1/engagements/{eng_id}/graph", headers=auth_headers)
     assert graph.status_code == 200
     assert len(graph.json()["nodes"]) >= 3
     assert len(graph.json()["edges"]) >= 2
 
+    # Settings bridge status includes live sandbox_executor health & tools map
+    from integrations.sandbox_client import sandbox_client
+
+    async def _sb_health(method: str, path: str, payload: object) -> Dict[str, object]:
+        return {
+            "reachable": True,
+            "status": "ok",
+            "tools": {"subfinder": True, "httpx": True, "katana": True, "verumx8": True},
+            "url": "http://verumx-runner:9000",
+        }
+
+    sandbox_client.set_transport(_sb_health)
     bridge = client.get("/api/v1/settings/bridge-status", headers=auth_headers)
     assert bridge.status_code == 200
-    assert bridge.json()["mode"] in {"local_live_burp", "headless_saas"}
+    bdata = bridge.json()
+    assert bdata["mode"] in {"local_live_burp", "headless_saas"}
+    assert bdata["sandbox_executor"]["reachable"] is True
+    assert bdata["sandbox_executor"]["tools"]["httpx"] is True

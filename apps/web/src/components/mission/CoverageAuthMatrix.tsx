@@ -98,6 +98,14 @@ export function CoverageAuthMatrix({ rows }: { rows: AuthMatrixRow[] }) {
         </div>
       </div>
 
+      {filtered.length === 0 ? (
+        <div className="p-10 text-center space-y-1.5">
+          <div className="font-display text-sm font-semibold text-white">
+            {t("mission.matrixEmptyTitle")}
+          </div>
+          <p className="text-xs text-slate-400">{t("mission.matrixEmptyDesc")}</p>
+        </div>
+      ) : (
       <div className="overflow-x-auto">
         <table className="w-full text-left border-collapse">
           <thead>
@@ -155,6 +163,7 @@ export function CoverageAuthMatrix({ rows }: { rows: AuthMatrixRow[] }) {
           </tbody>
         </table>
       </div>
+      )}
     </div>
   );
 }

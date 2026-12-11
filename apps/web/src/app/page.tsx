@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
@@ -26,8 +26,7 @@ import {
 import { AppShell } from "@/components/AppShell";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { useI18n } from "@/lib/i18n";
-import { fetchDashboardSummary } from "@/lib/api";
-import { DEMO_DASHBOARD } from "@/lib/demo-data";
+import { ApiError, fetchDashboardSummary } from "@/lib/api";
 import type { DashboardSummary, SeverityLevel } from "@/lib/types";
 import { formatCompactNumber, formatCurrency } from "@/lib/utils";
 
@@ -39,30 +38,71 @@ const SEVERITY_COLORS: Record<SeverityLevel, string> = {
   INFO: "#64748B",
 };
 
+const EMPTY_DASHBOARD: DashboardSummary = {
+  active_hunts: 0,
+  running_waves: 0,
+  verified_findings: 0,
+  critical_findings: 0,
+  high_findings: 0,
+  blocked_guardrail_events: 0,
+  total_token_spend_usd: 0,
+  total_tokens_used: 0,
+  severity_breakdown: [
+    { severity: "CRITICAL", count: 0 },
+    { severity: "HIGH", count: 0 },
+    { severity: "MEDIUM", count: 0 },
+    { severity: "LOW", count: 0 },
+  ],
+  telemetry_series: [],
+  engagements: [],
+  recent_guardrail_events: [],
+};
+
 export default function CommandCenterPage() {
   const { t, tDynamic } = useI18n();
-  const [data, setData] = useState<DashboardSummary>(DEMO_DASHBOARD);
-  const [apiLive, setApiLive] = useState(false);
+  const [data, setData] = useState<DashboardSummary>(EMPTY_DASHBOARD);
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  const loadSummary = useCallback(async () => {
+    setLoading(true);
+    setApiError(null);
+    try {
+      const summary = await fetchDashboardSummary();
+      setData(summary);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setApiError(
+          err.unreachable
+            ? t("common.apiUnreachable", { url: err.detail })
+            : err.detail
+        );
+      } else {
+        setApiError(t("auth.errorApiUnreachable"));
+      }
+      setData(EMPTY_DASHBOARD);
+    } finally {
+      setLoading(false);
+    }
+  }, [t]);
 
   useEffect(() => {
-    let active = true;
-    fetchDashboardSummary().then((res) => {
-      if (!active) return;
-      setData(res.data);
-      setApiLive(res.live);
-    });
-    return () => {
-      active = false;
-    };
-  }, []);
+    void loadSummary();
+  }, [loadSummary]);
 
   const severityChartData = data.severity_breakdown.map((bucket) => ({
     ...bucket,
     label: tDynamic(`status.${bucket.severity}`),
   }));
+  const hasVerifiedFindings = data.severity_breakdown.some((b) => b.count > 0);
 
   return (
-    <AppShell apiLive={apiLive} activeEngagementId={data.engagements[0]?.id}>
+    <AppShell
+      apiError={apiError}
+      onRetry={loadSummary}
+      activeEngagementId={data.engagements[0]?.id}
+      engagements={data.engagements}
+    >
       <div className="space-y-6">
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
@@ -92,7 +132,7 @@ export default function CommandCenterPage() {
               <Activity className="h-4 w-4 text-tactical-cyan" />
             </div>
             <div className="mt-3 font-display text-3xl font-bold text-white">
-              {data.active_hunts}
+              {loading ? "—" : data.active_hunts}
             </div>
             <div className="mt-1.5 text-xs font-mono text-tactical-cyan">
               {t("dashboard.kpiActiveHuntsSub", { waves: data.running_waves })}
@@ -107,7 +147,7 @@ export default function CommandCenterPage() {
               <ShieldCheck className="h-4 w-4 text-tactical-emerald" />
             </div>
             <div className="mt-3 font-display text-3xl font-bold text-white">
-              {data.verified_findings}
+              {loading ? "—" : data.verified_findings}
             </div>
             <div className="mt-1.5 text-xs font-mono text-tactical-emerald">
               {t("dashboard.kpiVerifiedFindingsSub", {
@@ -125,7 +165,7 @@ export default function CommandCenterPage() {
               <ShieldAlert className="h-4 w-4 text-tactical-violet" />
             </div>
             <div className="mt-3 font-display text-3xl font-bold text-white">
-              {data.blocked_guardrail_events}
+              {loading ? "—" : data.blocked_guardrail_events}
             </div>
             <div className="mt-1.5 text-xs font-mono text-tactical-violet">
               {t("dashboard.kpiGuardrailBlocksSub")}
@@ -140,7 +180,7 @@ export default function CommandCenterPage() {
               <Cpu className="h-4 w-4 text-tactical-indigo" />
             </div>
             <div className="mt-3 font-display text-3xl font-bold text-white">
-              {formatCurrency(data.total_token_spend_usd)}
+              {loading ? "—" : formatCurrency(data.total_token_spend_usd)}
             </div>
             <div className="mt-1.5 text-xs font-mono text-slate-400">
               {t("dashboard.kpiTokenSpendSub", {
@@ -173,50 +213,59 @@ export default function CommandCenterPage() {
               </div>
             </div>
 
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={data.telemetry_series} margin={{ top: 8, right: 12, left: -16, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="rpsFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#06B6D4" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#06B6D4" stopOpacity={0} />
-                    </linearGradient>
-                    <linearGradient id="blockFill" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="5%" stopColor="#A855F7" stopOpacity={0.35} />
-                      <stop offset="95%" stopColor="#A855F7" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1C2536" />
-                  <XAxis dataKey="time" stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
-                  <YAxis stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
-                  <Tooltip
-                    contentStyle={{
-                      backgroundColor: "#141B29",
-                      border: "1px solid #26344D",
-                      borderRadius: "8px",
-                      fontSize: "12px",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="allowed_rps"
-                    name={t("dashboard.legendAllowedRps")}
-                    stroke="#06B6D4"
-                    strokeWidth={2}
-                    fill="url(#rpsFill)"
-                  />
-                  <Area
-                    type="monotone"
-                    dataKey="blocked_events"
-                    name={t("dashboard.legendBlockedEvents")}
-                    stroke="#A855F7"
-                    strokeWidth={2}
-                    fill="url(#blockFill)"
-                  />
-                </AreaChart>
-              </ResponsiveContainer>
-            </div>
+            {data.telemetry_series.length === 0 ? (
+              <div className="h-64 w-full rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-6 text-center text-xs font-mono text-slate-500">
+                {loading ? t("app.loading") : t("dashboard.chartTelemetryEmpty")}
+              </div>
+            ) : (
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <AreaChart
+                    data={data.telemetry_series}
+                    margin={{ top: 8, right: 12, left: -16, bottom: 0 }}
+                  >
+                    <defs>
+                      <linearGradient id="rpsFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#06B6D4" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#06B6D4" stopOpacity={0} />
+                      </linearGradient>
+                      <linearGradient id="blockFill" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#A855F7" stopOpacity={0.35} />
+                        <stop offset="95%" stopColor="#A855F7" stopOpacity={0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1C2536" />
+                    <XAxis dataKey="time" stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
+                    <YAxis stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#141B29",
+                        border: "1px solid #26344D",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                        fontFamily: "var(--font-mono)",
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="allowed_rps"
+                      name={t("dashboard.legendAllowedRps")}
+                      stroke="#06B6D4"
+                      strokeWidth={2}
+                      fill="url(#rpsFill)"
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="blocked_events"
+                      name={t("dashboard.legendBlockedEvents")}
+                      stroke="#A855F7"
+                      strokeWidth={2}
+                      fill="url(#blockFill)"
+                    />
+                  </AreaChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </div>
 
           {/* CVSS Severity Breakdown */}
@@ -227,30 +276,39 @@ export default function CommandCenterPage() {
               </h2>
               <p className="text-xs text-slate-400">{t("dashboard.chartSeveritySubtitle")}</p>
             </div>
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={severityChartData} margin={{ top: 8, right: 12, left: -20, bottom: 0 }}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#1C2536" vertical={false} />
-                  <XAxis dataKey="label" stroke="#94A3B8" fontSize={11} fontFamily="var(--font-mono)" />
-                  <YAxis allowDecimals={false} stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
-                  <Tooltip
-                    cursor={{ fill: "rgba(28, 37, 54, 0.35)" }}
-                    contentStyle={{
-                      backgroundColor: "#141B29",
-                      border: "1px solid #26344D",
-                      borderRadius: "8px",
-                      fontSize: "12px",
-                      fontFamily: "var(--font-mono)",
-                    }}
-                  />
-                  <Bar dataKey="count" radius={[5, 5, 0, 0]} maxBarSize={44}>
-                    {severityChartData.map((entry) => (
-                      <Cell key={entry.severity} fill={SEVERITY_COLORS[entry.severity]} />
-                    ))}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
+            {!hasVerifiedFindings ? (
+              <div className="h-64 w-full rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-6 text-center text-xs font-mono text-slate-500">
+                {loading ? t("app.loading") : t("dashboard.chartSeverityEmpty")}
+              </div>
+            ) : (
+              <div className="h-64 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart
+                    data={severityChartData}
+                    margin={{ top: 8, right: 12, left: -20, bottom: 0 }}
+                  >
+                    <CartesianGrid strokeDasharray="3 3" stroke="#1C2536" vertical={false} />
+                    <XAxis dataKey="label" stroke="#94A3B8" fontSize={11} fontFamily="var(--font-mono)" />
+                    <YAxis allowDecimals={false} stroke="#64748B" fontSize={11} fontFamily="var(--font-mono)" />
+                    <Tooltip
+                      cursor={{ fill: "rgba(28, 37, 54, 0.35)" }}
+                      contentStyle={{
+                        backgroundColor: "#141B29",
+                        border: "1px solid #26344D",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                        fontFamily: "var(--font-mono)",
+                      }}
+                    />
+                    <Bar dataKey="count" radius={[5, 5, 0, 0]} maxBarSize={44}>
+                      {severityChartData.map((entry) => (
+                        <Cell key={entry.severity} fill={SEVERITY_COLORS[entry.severity]} />
+                      ))}
+                    </Bar>
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            )}
           </div>
         </div>
 
@@ -267,76 +325,95 @@ export default function CommandCenterPage() {
               <Zap className="h-4 w-4 text-tactical-cyan" />
             </div>
 
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-obsidian-border bg-obsidian-root/60 text-[11px] font-mono uppercase tracking-wider text-slate-500">
-                    <th className="py-3 px-4">{t("dashboard.colTarget")}</th>
-                    <th className="py-3 px-4">{t("dashboard.colPhase")}</th>
-                    <th className="py-3 px-4">{t("dashboard.colCoverage")}</th>
-                    <th className="py-3 px-4">{t("dashboard.colFindings")}</th>
-                    <th className="py-3 px-4">{t("dashboard.colSpend")}</th>
-                    <th className="py-3 px-4 text-right">{t("dashboard.colActions")}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-obsidian-border text-sm">
-                  {data.engagements.map((eng) => (
-                    <tr
-                      key={eng.id}
-                      className="hover:bg-obsidian-elevated/55 transition-colors"
+            {data.engagements.length === 0 ? (
+              <div className="p-10 text-center space-y-3">
+                <div className="font-display text-base font-semibold text-white">
+                  {loading ? t("app.loading") : t("dashboard.tableEmptyTitle")}
+                </div>
+                {!loading && (
+                  <>
+                    <p className="text-xs text-slate-400 max-w-md mx-auto">
+                      {t("dashboard.tableEmptyDesc")}
+                    </p>
+                    <Link
+                      href="/engagements/new"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-tactical-cyan/15 hover:bg-tactical-cyan/25 border border-tactical-cyan/40 text-xs font-mono font-semibold text-tactical-cyan"
                     >
-                      <td className="py-3.5 px-4">
-                        <div className="font-medium text-white">{eng.name}</div>
-                        <div className="text-xs font-mono text-slate-500">{eng.target_root}</div>
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <PhaseBadge state={eng.state} />
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-300">
-                        {t("dashboard.coverageTripleShort", {
-                          mapped: eng.coverage.mapped,
-                          deep: eng.coverage.deep,
-                          unknown: eng.coverage.unknown,
-                        })}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs">
-                        <span className="text-tactical-emerald font-semibold">
-                          {eng.verified_findings}
-                        </span>
-                        {eng.critical_count > 0 && (
-                          <span className="ml-2 px-1.5 py-0.5 rounded bg-tactical-crimson/15 text-tactical-crimson border border-tactical-crimson/35">
-                            {eng.critical_count} {t("status.CRITICAL")}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4 font-mono text-xs text-slate-300">
-                        <div>{formatCurrency(eng.token_spend_usd)}</div>
-                        <div className="text-slate-500">
-                          {eng.live_rps}/{eng.max_rps} {t("common.rpsUnit")}
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-right">
-                        <div className="inline-flex items-center gap-2">
-                          <Link
-                            href={`/engagements/${eng.id}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-tactical-cyan/12 hover:bg-tactical-cyan/20 text-tactical-cyan border border-tactical-cyan/35 text-xs font-medium transition-colors"
-                          >
-                            <span>{t("dashboard.openMission")}</span>
-                            <ArrowUpRight className="h-3.5 w-3.5" />
-                          </Link>
-                          <Link
-                            href={`/engagements/${eng.id}/findings`}
-                            className="inline-flex items-center px-2.5 py-1.5 rounded-md bg-obsidian-root hover:bg-obsidian-border text-slate-300 border border-obsidian-border text-xs font-medium transition-colors"
-                          >
-                            {t("dashboard.openFindings")}
-                          </Link>
-                        </div>
-                      </td>
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>{t("dashboard.quickLaunch")}</span>
+                    </Link>
+                  </>
+                )}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse">
+                  <thead>
+                    <tr className="border-b border-obsidian-border bg-obsidian-root/60 text-[11px] font-mono uppercase tracking-wider text-slate-500">
+                      <th className="py-3 px-4">{t("dashboard.colTarget")}</th>
+                      <th className="py-3 px-4">{t("dashboard.colPhase")}</th>
+                      <th className="py-3 px-4">{t("dashboard.colCoverage")}</th>
+                      <th className="py-3 px-4">{t("dashboard.colFindings")}</th>
+                      <th className="py-3 px-4">{t("dashboard.colSpend")}</th>
+                      <th className="py-3 px-4 text-right">{t("dashboard.colActions")}</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody className="divide-y divide-obsidian-border text-sm">
+                    {data.engagements.map((eng) => (
+                      <tr key={eng.id} className="hover:bg-obsidian-elevated/55 transition-colors">
+                        <td className="py-3.5 px-4">
+                          <div className="font-medium text-white">{eng.name}</div>
+                          <div className="text-xs font-mono text-slate-500">{eng.target_root}</div>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <PhaseBadge state={eng.state} />
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-xs text-slate-300">
+                          {t("dashboard.coverageTripleShort", {
+                            mapped: eng.coverage.mapped,
+                            deep: eng.coverage.deep,
+                            unknown: eng.coverage.unknown,
+                          })}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-xs">
+                          <span className="text-tactical-emerald font-semibold">
+                            {eng.verified_findings}
+                          </span>
+                          {eng.critical_count > 0 && (
+                            <span className="ml-2 px-1.5 py-0.5 rounded bg-tactical-crimson/15 text-tactical-crimson border border-tactical-crimson/35">
+                              {eng.critical_count} {t("status.CRITICAL")}
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-4 font-mono text-xs text-slate-300">
+                          <div>{formatCurrency(eng.token_spend_usd)}</div>
+                          <div className="text-slate-500">
+                            {eng.live_rps}/{eng.max_rps} {t("common.rpsUnit")}
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-right">
+                          <div className="inline-flex items-center gap-2">
+                            <Link
+                              href={`/engagements/${eng.id}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-tactical-cyan/12 hover:bg-tactical-cyan/20 text-tactical-cyan border border-tactical-cyan/35 text-xs font-medium transition-colors"
+                            >
+                              <span>{t("dashboard.openMission")}</span>
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </Link>
+                            <Link
+                              href={`/engagements/${eng.id}/findings`}
+                              className="inline-flex items-center px-2.5 py-1.5 rounded-md bg-obsidian-root hover:bg-obsidian-border text-slate-300 border border-obsidian-border text-xs font-medium transition-colors"
+                            >
+                              {t("dashboard.openFindings")}
+                            </Link>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
 
           {/* Guardrail Interventions Feed */}
@@ -348,24 +425,30 @@ export default function CommandCenterPage() {
               <p className="text-xs text-slate-400">{t("dashboard.guardrailFeedSubtitle")}</p>
             </div>
             <div className="p-4 space-y-3 flex-1">
-              {data.recent_guardrail_events.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="p-3 rounded-lg bg-obsidian-root border border-tactical-violet/35 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
-                    <span className="px-1.5 py-0.5 rounded bg-tactical-violet/20 text-purple-300 font-semibold">
-                      {ev.status_code} {t("common.blocked")}
-                    </span>
-                    <span className="text-slate-500">{ev.timestamp}</span>
-                  </div>
-                  <div className="text-xs font-mono text-slate-200 break-all">
-                    <span className="text-tactical-cyan mr-1.5">{ev.method}</span>
-                    {ev.url}
-                  </div>
-                  <div className="text-[11px] font-mono text-purple-300/90">{ev.reason}</div>
+              {data.recent_guardrail_events.length === 0 ? (
+                <div className="h-full min-h-[140px] rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border flex items-center justify-center p-4 text-center text-xs font-mono text-slate-500">
+                  {t("dashboard.guardrailFeedEmpty")}
                 </div>
-              ))}
+              ) : (
+                data.recent_guardrail_events.map((ev) => (
+                  <div
+                    key={ev.id}
+                    className="p-3 rounded-lg bg-obsidian-root border border-tactical-violet/35 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                      <span className="px-1.5 py-0.5 rounded bg-tactical-violet/20 text-purple-300 font-semibold">
+                        {ev.status_code} {t("common.blocked")}
+                      </span>
+                      <span className="text-slate-500">{ev.timestamp}</span>
+                    </div>
+                    <div className="text-xs font-mono text-slate-200 break-all">
+                      <span className="text-tactical-cyan mr-1.5">{ev.method}</span>
+                      {ev.url}
+                    </div>
+                    <div className="text-[11px] font-mono text-purple-300/90">{ev.reason}</div>
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>

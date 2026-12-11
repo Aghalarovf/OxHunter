@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -13,9 +14,13 @@ class BudgetExceededError(Exception):
     """Raised when an engagement or stage exceeds its configured USD budget cap."""
 
 
+class ProviderNotConfiguredError(RuntimeError):
+    """Raised when a configured LLM provider lacks credentials in Vault/.env or is unreachable."""
+
+
 SUPPORTED_PROVIDERS: Dict[str, Dict[str, Any]] = {
     "anthropic": {
-        "label": "Anthropic Claude",
+        "label": "Anthropic",
         "default_model": "claude-3-7-sonnet-latest",
         "models": ["claude-3-7-sonnet-latest", "claude-3-5-sonnet-latest", "claude-3-5-haiku-latest"],
         "env_var": "ANTHROPIC_API_KEY",
@@ -65,7 +70,7 @@ SUPPORTED_PROVIDERS: Dict[str, Dict[str, Any]] = {
         "price_per_1m_output": 10.0,
     },
     "ollama": {
-        "label": "Local Ollama",
+        "label": "Ollama",
         "default_model": "qwen2.5:14b",
         "models": ["qwen2.5:14b", "llama3.3:70b", "deepseek-r1:14b"],
         "env_var": "OLLAMA_BASE_URL",
@@ -170,7 +175,6 @@ class LLMRequest:
     spent_usd: float = 0.0
     engagement_budget_usd: float = 25.0
     stage_spent_usd: float = 0.0
-    allow_offline_simulation: bool = True
 
 
 @dataclass
@@ -185,14 +189,63 @@ class LLMResponse:
     cost_usd: float
     latency_ms: float
     injected_objectives: List[str] = field(default_factory=list)
-    simulated: bool = False
+    parsed_json: Optional[Dict[str, Any]] = None
+
+
+JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def parse_structured_json(text: str) -> Optional[Dict[str, Any]]:
+    """Extract a structured JSON object from raw LLM output or fenced ```json blocks."""
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
+        pass
+    m = JSON_FENCE_RE.search(raw)
+    if m:
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        try:
+            obj = json.loads(raw[start : end + 1])
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+    return None
+
+
+TransportCallable = Callable[
+    [StageRoutingConfig, str, str, str, str],
+    Coroutine[Any, Any, Tuple[str, int, int]],
+]
 
 
 class HybridLLMRouter:
-    """Unified async LLM router across Anthropic, Gemini, OpenAI, DeepSeek, OpenRouter, and Ollama."""
+    """Fail-closed async LLM router across Anthropic, Gemini, OpenAI, DeepSeek, OpenRouter, and Ollama."""
 
-    def __init__(self, timeout_seconds: float = 45.0) -> None:
+    def __init__(
+        self,
+        timeout_seconds: float = 45.0,
+        transport: Optional[TransportCallable] = None,
+    ) -> None:
         self.timeout_seconds = timeout_seconds
+        self._transport = transport
+
+    def set_transport(self, transport: Optional[TransportCallable]) -> None:
+        """Explicit transport hook for unit tests (never populated in production)."""
+        self._transport = transport
 
     def resolve_stage_config(
         self,
@@ -224,7 +277,7 @@ class HybridLLMRouter:
         base_system_prompt: str,
         engagement_objective: str = "",
         stage_objective: str = "",
-    ) -> tuple[str, List[str]]:
+    ) -> Tuple[str, List[str]]:
         """Inject operator-controlled global and stage custom objectives into the prompt context."""
         objectives: List[str] = []
         blocks = [base_system_prompt.strip()]
@@ -239,14 +292,18 @@ class HybridLLMRouter:
             blocks.append(f"\n[OPERATOR CUSTOM OBJECTIVE - STAGE]\n{sobj}")
         return "\n".join(blocks).strip(), objectives
 
-    def _resolve_credentials(self, provider: str, explicit_key: Optional[str], explicit_url: Optional[str]) -> tuple[str, str]:
-        meta = SUPPORTED_PROVIDERS.get(provider, SUPPORTED_PROVIDERS["openai"])
-        env_val = os.getenv(meta["env_var"], "")
+    def _resolve_credentials(
+        self, provider: str, explicit_key: Optional[str], explicit_url: Optional[str]
+    ) -> Tuple[str, str]:
+        if provider not in SUPPORTED_PROVIDERS:
+            raise ProviderNotConfiguredError(f"Unsupported LLM provider '{provider}'")
+        meta = SUPPORTED_PROVIDERS[provider]
+        env_val = os.getenv(meta["env_var"], "").strip()
         if provider == "ollama":
-            url = explicit_url or explicit_key or env_val or meta["base_url"]
+            url = (explicit_url or explicit_key or env_val or meta["base_url"]).strip()
             return "", url.rstrip("/")
-        api_key = explicit_key or env_val
-        base_url = explicit_url or meta["base_url"]
+        api_key = (explicit_key or env_val).strip()
+        base_url = (explicit_url or meta["base_url"]).strip()
         return api_key, base_url
 
     async def complete(self, req: LLMRequest) -> LLMResponse:
@@ -271,12 +328,18 @@ class HybridLLMRouter:
         api_key, base_url = self._resolve_credentials(cfg.provider, req.api_key, req.base_url)
 
         started = time.perf_counter()
-        if cfg.provider != "ollama" and not api_key:
-            if req.allow_offline_simulation:
-                return self._simulate_response(cfg, system_prompt, req.user_prompt, injected, started)
-            raise RuntimeError(f"Missing API key for LLM provider '{cfg.provider}'")
 
-        try:
+        if self._transport is not None:
+            content, in_tok, out_tok = await self._transport(
+                cfg, system_prompt, req.user_prompt, api_key, base_url
+            )
+        else:
+            meta = SUPPORTED_PROVIDERS[cfg.provider]
+            if cfg.provider != "ollama" and not api_key:
+                raise ProviderNotConfiguredError(
+                    f"{meta['label']} API key is not configured in Vault or .env ({meta['env_var']})"
+                )
+
             if cfg.provider == "anthropic":
                 content, in_tok, out_tok = await self._call_anthropic(
                     base_url, api_key, cfg, system_prompt, req.user_prompt
@@ -286,18 +349,18 @@ class HybridLLMRouter:
                     base_url, api_key, cfg, system_prompt, req.user_prompt
                 )
             elif cfg.provider == "ollama":
-                content, in_tok, out_tok = await self._call_ollama(
-                    base_url, cfg, system_prompt, req.user_prompt
-                )
+                try:
+                    content, in_tok, out_tok = await self._call_ollama(
+                        base_url, cfg, system_prompt, req.user_prompt
+                    )
+                except Exception as exc:
+                    raise ProviderNotConfiguredError(
+                        f"Ollama endpoint '{base_url}' is unreachable or returned an error: {exc}"
+                    ) from exc
             else:
-                # OpenAI, DeepSeek, OpenRouter all follow OpenAI-compatible chat completions
                 content, in_tok, out_tok = await self._call_openai_compat(
                     base_url, api_key, cfg, system_prompt, req.user_prompt
                 )
-        except Exception:
-            if req.allow_offline_simulation and cfg.provider == "ollama":
-                return self._simulate_response(cfg, system_prompt, req.user_prompt, injected, started)
-            raise
 
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         total_tok = in_tok + out_tok
@@ -313,65 +376,14 @@ class HybridLLMRouter:
             cost_usd=cost,
             latency_ms=latency_ms,
             injected_objectives=injected,
-            simulated=False,
+            parsed_json=parse_structured_json(content),
         )
 
-    def _simulate_response(
-        self,
-        cfg: StageRoutingConfig,
-        system_prompt: str,
-        user_prompt: str,
-        injected: List[str],
-        started: float,
-    ) -> LLMResponse:
-        prompt_tokens = max(64, (len(system_prompt) + len(user_prompt)) // 4)
-        obj_note = f" | Active objective: {injected[0][:120]}" if injected else ""
-        if cfg.stage_role == "critic":
-            content = json.dumps(
-                {
-                    "verdict": "SURVIVES",
-                    "confidence": "CONFIRMED",
-                    "rationale": f"Distinct hunt and replay observations corroborate unauthorized cross-actor access.{obj_note}",
-                }
-            )
-        elif cfg.stage_role == "replay_validator":
-            content = json.dumps(
-                {
-                    "reproduced": True,
-                    "status": "CONFIRMED",
-                    "summary": f"Independent replay confirmed reproducible response delta across authorized test actors.{obj_note}",
-                }
-            )
-        elif cfg.stage_role == "wave_hunter":
-            content = json.dumps(
-                {
-                    "status": "HYPOTHESIS",
-                    "attempts": 8,
-                    "summary": f"Bounded wave analysis mapped target surface and flagged candidate authorization boundary.{obj_note}",
-                }
-            )
-        else:
-            content = (
-                f"[{cfg.stage_role}:{cfg.provider}/{cfg.model_name}] "
-                f"Processed stage analysis within guardrail boundaries.{obj_note}"
-            )
-        completion_tokens = max(32, len(content) // 4)
-        total_tokens = prompt_tokens + completion_tokens
-        cost = self.estimate_cost_usd(cfg.provider, prompt_tokens, completion_tokens)
-        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        return LLMResponse(
-            provider=cfg.provider,
-            model_name=cfg.model_name,
-            stage_role=cfg.stage_role,
-            content=content,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            cost_usd=cost,
-            latency_ms=latency_ms,
-            injected_objectives=injected,
-            simulated=True,
-        )
+    async def complete_json(self, req: LLMRequest) -> Tuple[Dict[str, Any], LLMResponse]:
+        """Run an LLM completion and parse a structured JSON action/verdict dictionary."""
+        resp = await self.complete(req)
+        parsed = resp.parsed_json if resp.parsed_json is not None else {}
+        return parsed, resp
 
     async def _call_anthropic(
         self,
@@ -380,7 +392,7 @@ class HybridLLMRouter:
         cfg: StageRoutingConfig,
         system_prompt: str,
         user_prompt: str,
-    ) -> tuple[str, int, int]:
+    ) -> Tuple[str, int, int]:
         headers = {
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
@@ -411,7 +423,7 @@ class HybridLLMRouter:
         cfg: StageRoutingConfig,
         system_prompt: str,
         user_prompt: str,
-    ) -> tuple[str, int, int]:
+    ) -> Tuple[str, int, int]:
         url = f"{base_url.rstrip('/')}/{cfg.model_name}:generateContent?key={api_key}"
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
@@ -444,7 +456,7 @@ class HybridLLMRouter:
         cfg: StageRoutingConfig,
         system_prompt: str,
         user_prompt: str,
-    ) -> tuple[str, int, int]:
+    ) -> Tuple[str, int, int]:
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
@@ -482,7 +494,7 @@ class HybridLLMRouter:
         cfg: StageRoutingConfig,
         system_prompt: str,
         user_prompt: str,
-    ) -> tuple[str, int, int]:
+    ) -> Tuple[str, int, int]:
         url = f"{base_url.rstrip('/')}/api/chat"
         payload = {
             "model": cfg.model_name,

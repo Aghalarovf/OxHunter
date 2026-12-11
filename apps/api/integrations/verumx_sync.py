@@ -423,11 +423,11 @@ class VerumXSyncer:
             "# actor x object (+ property columns when extra fields appear)",
             "# cells: untested | expected-allow | expected-deny | unexpected-read | unexpected-write | chained | blocked-prereq | out-of-scope",
             "actors: [unauth, userA, userB, stale]",
-            "objects:",
         ]
         if not endpoints:
-            lines.append("  - /api/v1/profile | unauth:untested | userA:untested | userB:untested | stale:untested")
+            lines.append("objects: []")
         else:
+            lines.append("objects:")
             for ep in endpoints[:25]:
                 path = ep.get("path", "/")
                 lines.append(f"  - {path} | unauth:untested | userA:untested | userB:untested | stale:untested")

@@ -5,8 +5,10 @@ from llm.router import (
     HybridLLMRouter,
     LLMRequest,
     LLMResponse,
+    ProviderNotConfiguredError,
     StageRoutingConfig,
     llm_router,
+    parse_structured_json,
 )
 
 __all__ = [
@@ -16,6 +18,8 @@ __all__ = [
     "HybridLLMRouter",
     "LLMRequest",
     "LLMResponse",
+    "ProviderNotConfiguredError",
     "StageRoutingConfig",
     "llm_router",
+    "parse_structured_json",
 ]

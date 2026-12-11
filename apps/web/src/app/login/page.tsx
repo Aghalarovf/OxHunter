@@ -13,15 +13,15 @@ import {
   Terminal,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
-import { loginOperator, registerOperator } from "@/lib/api";
+import { ApiError, loginOperator, registerOperator } from "@/lib/api";
 import { BrandMark } from "@/components/BrandMark";
 
 export default function LoginPage() {
   const router = useRouter();
   const { t, locale, setLocale, availableLocales } = useI18n();
   const [mode, setMode] = useState<"signin" | "signup">("signin");
-  const [email, setEmail] = useState("operator@oxhunter.local");
-  const [password, setPassword] = useState("OxHunter!Dev2026");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
   const [orgName, setOrgName] = useState("");
   const [loading, setLoading] = useState(false);
@@ -43,21 +43,25 @@ export default function LoginPage() {
           email: email.trim(),
           password,
           full_name: fullName.trim() || email.split("@")[0],
-          organization_name: orgName.trim() || "OxHunter Ops",
+          organization_name: orgName.trim() || "",
         });
       }
       router.push("/");
-    } catch {
-      setError(t("auth.errorInvalidCredentials"));
+    } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.unreachable) {
+          setError(t("auth.errorApiUnreachable"));
+        } else if (err.status === 401) {
+          setError(err.detail || t("auth.errorInvalidCredentials"));
+        } else {
+          setError(err.detail || t("auth.errorInvalidCredentials"));
+        }
+      } else {
+        setError(t("auth.errorInvalidCredentials"));
+      }
     } finally {
       setLoading(false);
     }
-  };
-
-  const handlePreviewEnter = async () => {
-    setLoading(true);
-    await loginOperator("operator@oxhunter.sec", "preview-session");
-    router.push("/");
   };
 
   return (
@@ -126,11 +130,22 @@ export default function LoginPage() {
             <div className="relative w-64 h-64 rounded-full border border-obsidian-border bg-obsidian-card/85 flex items-center justify-center shadow-tactical">
               <svg viewBox="0 0 240 240" className="w-full h-full" aria-hidden="true">
                 <circle cx="120" cy="120" r="102" fill="none" stroke="#1C2536" strokeWidth="1" />
-                <circle cx="120" cy="120" r="70" fill="none" stroke="#1C2536" strokeDasharray="4 4" strokeWidth="1" />
+                <circle
+                  cx="120"
+                  cy="120"
+                  r="70"
+                  fill="none"
+                  stroke="#1C2536"
+                  strokeDasharray="4 4"
+                  strokeWidth="1"
+                />
                 <circle cx="120" cy="120" r="38" fill="none" stroke="#1C2536" strokeWidth="1" />
                 <line x1="120" y1="12" x2="120" y2="228" stroke="#1C2536" strokeWidth="1" />
                 <line x1="12" y1="120" x2="228" y2="120" stroke="#1C2536" strokeWidth="1" />
-                <g className="origin-center animate-radar-sweep" style={{ transformOrigin: "120px 120px" }}>
+                <g
+                  className="origin-center animate-radar-sweep"
+                  style={{ transformOrigin: "120px 120px" }}
+                >
                   <path
                     d="M120 120 L120 18 A102 102 0 0 1 196 52 Z"
                     fill="url(#radarGrad)"
@@ -144,7 +159,6 @@ export default function LoginPage() {
                     <stop offset="100%" stopColor="#06B6D4" stopOpacity="0" />
                   </linearGradient>
                 </defs>
-                {/* Live Surface Nodes */}
                 <circle cx="162" cy="76" r="4" fill="#10B981" className="animate-pulse" />
                 <circle cx="82" cy="92" r="3.5" fill="#06B6D4" />
                 <circle cx="155" cy="160" r="4.5" fill="#F43F5E" className="animate-pulse" />
@@ -278,6 +292,7 @@ export default function LoginPage() {
                 </label>
                 <input
                   type="email"
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder={t("auth.emailPlaceholder")}
@@ -291,6 +306,7 @@ export default function LoginPage() {
                 </label>
                 <input
                   type="password"
+                  autoComplete={mode === "signin" ? "current-password" : "new-password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder={t("auth.passwordPlaceholder")}
@@ -331,14 +347,6 @@ export default function LoginPage() {
                 <ArrowRight className="h-4 w-4" />
               </button>
             </form>
-
-            <button
-              type="button"
-              onClick={handlePreviewEnter}
-              className="w-full py-2 px-3 rounded-lg bg-obsidian-elevated hover:bg-obsidian-border text-xs font-mono text-slate-300 border border-obsidian-border transition-colors"
-            >
-              {t("auth.demoAccessButton")}
-            </button>
           </div>
 
           <div className="flex items-center justify-center gap-2 text-[11px] font-mono text-slate-500">

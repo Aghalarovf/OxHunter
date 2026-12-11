@@ -1,6 +1,6 @@
 "use client";
 
-import React, { use, useEffect, useMemo, useState } from "react";
+import React, { use, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -18,8 +18,7 @@ import {
 import { AppShell } from "@/components/AppShell";
 import { SeverityBadge, VerdictBadge } from "@/components/StatusBadges";
 import { useI18n } from "@/lib/i18n";
-import { exportEngagementReport, fetchFindings } from "@/lib/api";
-import { DEMO_FINDINGS } from "@/lib/demo-data";
+import { ApiError, exportEngagementReport, fetchFindings } from "@/lib/api";
 import type { FindingRecord, SeverityLevel } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -31,28 +30,44 @@ export default function FindingsReportCenterPage({
   const { id } = use(params);
   const { t, tDynamic } = useI18n();
 
-  const [apiLive, setApiLive] = useState(false);
-  const [findings, setFindings] = useState<FindingRecord[]>(DEMO_FINDINGS);
+  const [loading, setLoading] = useState(true);
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [findings, setFindings] = useState<FindingRecord[]>([]);
   const [bucket, setBucket] = useState<"verified" | "rejected">("verified");
   const [severityFilter, setSeverityFilter] = useState<"ALL" | SeverityLevel>("ALL");
   const [search, setSearch] = useState("");
-  const [selectedId, setSelectedId] = useState<string>(DEMO_FINDINGS[0]?.id ?? "");
+  const [selectedId, setSelectedId] = useState<string>("");
   const [pocTab, setPocTab] = useState<"curl" | "python">("curl");
   const [copied, setCopied] = useState(false);
   const [exportStatus, setExportStatus] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const loadFindings = useCallback(async () => {
+    setLoading(true);
+    setApiError(null);
+    try {
+      const list = await fetchFindings(id);
+      setFindings(list);
+      if (list[0]) setSelectedId(list[0].id);
+    } catch (err) {
+      if (err instanceof ApiError) {
+        setApiError(
+          err.unreachable
+            ? t("common.apiUnreachable", { url: err.detail })
+            : err.detail
+        );
+      } else {
+        setApiError(t("auth.errorApiUnreachable"));
+      }
+      setFindings([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [id, t]);
 
   useEffect(() => {
-    let active = true;
-    fetchFindings(id).then((res) => {
-      if (!active) return;
-      setApiLive(res.live);
-      setFindings(res.data);
-      if (res.data[0]) setSelectedId(res.data[0].id);
-    });
-    return () => {
-      active = false;
-    };
-  }, [id]);
+    void loadFindings();
+  }, [loadFindings]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -89,17 +104,24 @@ export default function FindingsReportCenterPage({
   };
 
   const handleExport = async (format: "markdown" | "pdf" | "poc" | "zip") => {
+    setExportError(null);
     setExportStatus(t("findings.exporting", { format: format.toUpperCase() }));
-    const res = await exportEngagementReport(id, format, findings);
-    setExportStatus(t("findings.exportReady", { filename: res.filename }));
-    setTimeout(() => setExportStatus(null), 3500);
+    try {
+      const res = await exportEngagementReport(id, format);
+      setExportStatus(t("findings.exportReady", { filename: res.filename }));
+      setTimeout(() => setExportStatus(null), 3500);
+    } catch (err) {
+      setExportStatus(null);
+      const detailMsg = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setExportError(t("findings.exportFailed", { detail: detailMsg }));
+    }
   };
 
   const verifiedCount = findings.filter((f) => f.verdict === "SURVIVES").length;
   const rejectedCount = findings.length - verifiedCount;
 
   return (
-    <AppShell apiLive={apiLive} activeEngagementId={id}>
+    <AppShell apiError={apiError} onRetry={loadFindings} activeEngagementId={id}>
       <div className="space-y-5">
         {/* Header & Multi-Format Export Strip */}
         <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
@@ -159,6 +181,12 @@ export default function FindingsReportCenterPage({
         {exportStatus && (
           <div className="px-4 py-2.5 rounded-lg bg-tactical-emerald/12 border border-tactical-emerald/40 text-xs font-mono text-tactical-emerald">
             {exportStatus}
+          </div>
+        )}
+
+        {exportError && (
+          <div className="px-4 py-2.5 rounded-lg bg-tactical-crimson/12 border border-tactical-crimson/40 text-xs font-mono text-tactical-crimson">
+            {exportError}
           </div>
         )}
 
@@ -225,7 +253,11 @@ export default function FindingsReportCenterPage({
         </div>
 
         {/* Split Findings List + Inspector */}
-        {filtered.length === 0 ? (
+        {loading ? (
+          <div className="p-12 rounded-xl tactical-card text-center font-mono text-xs text-slate-400">
+            {t("app.loading")}
+          </div>
+        ) : filtered.length === 0 ? (
           <div className="p-12 rounded-xl tactical-card text-center space-y-2">
             <div className="font-display text-lg font-semibold text-white">
               {t("findings.emptyStateTitle")}
@@ -234,7 +266,6 @@ export default function FindingsReportCenterPage({
           </div>
         ) : (
           <div className="grid xl:grid-cols-12 gap-4">
-            {/* List */}
             <div className="xl:col-span-4 space-y-2.5">
               {filtered.map((item) => {
                 const isSelected = activeFinding?.id === item.id;
@@ -271,32 +302,30 @@ export default function FindingsReportCenterPage({
               })}
             </div>
 
-            {/* Detail Workspace */}
             {activeFinding && (
               <div className="xl:col-span-8 space-y-4">
                 <div className="p-5 rounded-xl tactical-card space-y-4">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="space-y-1.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <SeverityBadge severity={activeFinding.severity} />
-                        <VerdictBadge verdict={activeFinding.verdict} />
-                        <span className="px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-slate-300">
-                          {t("findings.cvssLabel")} {activeFinding.cvss_score}
-                        </span>
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <SeverityBadge severity={activeFinding.severity} />
+                      <VerdictBadge verdict={activeFinding.verdict} />
+                      <span className="px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-slate-300">
+                        {t("findings.cvssLabel")} {activeFinding.cvss_score}
+                      </span>
+                      {activeFinding.cwe && (
                         <span className="px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-tactical-cyan">
                           {activeFinding.cwe}
                         </span>
-                      </div>
-                      <h2 className="font-display text-xl font-bold text-white">
-                        {activeFinding.title}
-                      </h2>
-                      <div className="font-mono text-xs text-slate-400">
-                        {activeFinding.method} {activeFinding.endpoint} · {activeFinding.cvss_vector}
-                      </div>
+                      )}
+                    </div>
+                    <h2 className="font-display text-xl font-bold text-white">
+                      {activeFinding.title}
+                    </h2>
+                    <div className="font-mono text-xs text-slate-400">
+                      {activeFinding.method} {activeFinding.endpoint} · {activeFinding.cvss_vector}
                     </div>
                   </div>
 
-                  {/* Step 2 Verdicts */}
                   <div className="flex flex-wrap gap-2">
                     <span
                       className={cn(
@@ -330,7 +359,7 @@ export default function FindingsReportCenterPage({
                         {t("findings.impactTitle")}
                       </div>
                       <p className="mt-1.5 text-sm text-slate-200 leading-relaxed">
-                        {activeFinding.impact_summary}
+                        {activeFinding.impact_summary || t("common.none")}
                       </p>
                     </div>
                     <div>
@@ -338,7 +367,7 @@ export default function FindingsReportCenterPage({
                         {t("findings.criticNotesTitle")}
                       </div>
                       <p className="mt-1.5 text-sm text-slate-300 leading-relaxed">
-                        {activeFinding.critic_notes}
+                        {activeFinding.critic_notes || t("common.none")}
                       </p>
                     </div>
                   </div>

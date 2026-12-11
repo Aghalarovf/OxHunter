@@ -10,6 +10,7 @@ from core.config import get_settings
 from core.db import get_db
 from core.security import get_current_user
 from integrations.safety_proxy import safety_proxy_client
+from integrations.sandbox_client import sandbox_client
 from models.entities import SessionState, User, VaultSecret
 
 router = APIRouter(prefix="/api/v1/settings", tags=["settings"])
@@ -27,6 +28,8 @@ async def get_bridge_status(
     oxburp_path = _runtime_bridge_overrides.get("oxburp_watch_path", settings.oxburp_watch_path)
 
     proxy_health = await safety_proxy_client.health()
+    sandbox_health = await sandbox_client.health()
+
     secrets = (
         await db.execute(
             select(VaultSecret).where(
@@ -51,6 +54,13 @@ async def get_bridge_status(
             "proxy_url": settings.safety_proxy_http_url,
             "reachable": proxy_health.get("reachable", False),
             "details": proxy_health,
+        },
+        "sandbox_executor": {
+            "url": settings.sandbox_executor_url,
+            "reachable": bool(sandbox_health.get("reachable", False)),
+            "status": sandbox_health.get("status", "unreachable"),
+            "tools": sandbox_health.get("tools", {}),
+            "error": sandbox_health.get("error"),
         },
         "burp_upstream": {
             "enabled": bool(burp_url),

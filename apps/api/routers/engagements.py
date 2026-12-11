@@ -275,8 +275,16 @@ async def get_engagement(
             await db.execute(select(WaveJob).where(WaveJob.run_id == latest_run.id))
         ).scalars().all()
 
+    proxy_stats = await safety_proxy_client.stats(eng.id)
+    live_rps = (
+        float(proxy_stats["data"].get("current_rps") or 0.0)
+        if proxy_stats.get("ok") and isinstance(proxy_stats.get("data"), dict)
+        else (float(latest_run.current_rps or 0.0) if latest_run else 0.0)
+    )
+
     return {
         **EngagementOut.model_validate(eng).model_dump(mode="json"),
+        "live_rps": live_rps,
         "stage_configs": [StageConfigOut.model_validate(s).model_dump(mode="json") for s in stages],
         "latest_run": (
             {

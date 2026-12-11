@@ -89,6 +89,14 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("OXBURP_WATCH_PATH", "OXBURP_LIVE_DIR"),
     )
+    sandbox_executor_url: str = Field(
+        default="http://verumx-runner:9000",
+        alias="SANDBOX_EXECUTOR_URL",
+    )
+    sandbox_exec_token: str = Field(
+        default="",
+        alias="SANDBOX_EXEC_TOKEN",
+    )
 
     # Orchestrator defaults
     default_max_parallel_hunters: int = 3

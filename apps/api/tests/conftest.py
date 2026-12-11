@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import sys
 from pathlib import Path
 from typing import Dict, Generator
@@ -15,7 +14,7 @@ if str(API_ROOT) not in sys.path:
 
 
 @pytest.fixture()
-def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
     eng_dir = tmp_path / "engagements"
     eng_dir.mkdir(parents=True, exist_ok=True)
     db_file = tmp_path / "test_oxhunter.db"
@@ -26,10 +25,24 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("VAULT_MASTER_KEY", "test-vault-master-key-at-least-32-bytes")
     monkeypatch.setenv("BOOTSTRAP_DEV_USER", "true")
     monkeypatch.setenv("SAFETY_PROXY_CONTROL_URL", "http://127.0.0.1:19999")
+    monkeypatch.setenv("SANDBOX_EXECUTOR_URL", "http://127.0.0.1:19998")
+    monkeypatch.setenv("SANDBOX_EXEC_TOKEN", "test-sandbox-token")
+
+    # Clear any host LLM keys so fail-closed tests are deterministic
+    for env_var in (
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
+        "DEEPSEEK_API_KEY",
+        "OPENROUTER_API_KEY",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
 
     from core.config import reset_settings_cache
     from core.db import db_manager
+    from integrations.sandbox_client import sandbox_client
     from integrations.verumx_sync import verumx_syncer
+    from llm.router import llm_router
     from orchestrator.events import event_bus
     from orchestrator.state_machine import orchestrator
 
@@ -38,9 +51,18 @@ def test_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     verumx_syncer._base_dir = eng_dir
     event_bus.clear_history()
     orchestrator._runtimes.clear()
+    llm_router.set_transport(None)
+    sandbox_client.set_transport(None)
+    orchestrator.set_kill_proxy_callback(None)
+    orchestrator.set_kill_sandbox_callback(None)
 
     asyncio.run(db_manager.init_models())
-    return eng_dir
+    yield eng_dir
+
+    llm_router.set_transport(None)
+    sandbox_client.set_transport(None)
+    orchestrator.set_kill_proxy_callback(None)
+    orchestrator.set_kill_sandbox_callback(None)
 
 
 @pytest.fixture()

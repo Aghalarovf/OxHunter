@@ -19,7 +19,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
 import { useI18n } from "@/lib/i18n";
-import { createAndStartEngagement, parseProgramIngest } from "@/lib/api";
+import { ApiError, createAndStartEngagement, parseProgramIngest } from "@/lib/api";
 import {
   DEFAULT_STAGE_CONFIGS,
   PRESET_STAGE_CONFIGS,
@@ -40,32 +40,23 @@ export default function NewEngagementWizardPage() {
   const { t, tDynamic } = useI18n();
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
 
-  // Step 1: Multi-Source Ingest
-  const [name, setName] = useState("Acme Pay API v2 Assessment");
+  // Step 1: Multi-Source Ingest (clean empty initial values — zero hardcoded targets)
+  const [name, setName] = useState("");
   const [programSource, setProgramSource] = useState<
     "hackerone" | "bugcrowd" | "intigriti" | "custom"
   >("hackerone");
   const [rawDump, setRawDump] = useState("");
-  const [nakedDomains, setNakedDomains] = useState(
-    "api.acme-pay.example\napp.acme-pay.example\n*.auth.acme-pay.example"
-  );
+  const [nakedDomains, setNakedDomains] = useState("");
   const [uploadedFiles, setUploadedFiles] = useState<string[]>([]);
   const [parsing, setParsing] = useState(false);
   const [parseMessage, setParseMessage] = useState<string | null>(null);
   const [ingestedEngagementId, setIngestedEngagementId] = useState<string | undefined>(undefined);
 
   // Step 2: Scope & Hardened Guardrails
-  const [inScopeText, setInScopeText] = useState(
-    "api.acme-pay.example\napp.acme-pay.example\n*.auth.acme-pay.example"
-  );
-  const [outOfScopeText, setOutOfScopeText] = useState(
-    "status.acme-pay.example\nbilling-prod.acme-pay.example"
-  );
+  const [inScopeText, setInScopeText] = useState("");
+  const [outOfScopeText, setOutOfScopeText] = useState("");
   const [allowLocalLab, setAllowLocalLab] = useState(false);
-  const [accounts, setAccounts] = useState<AuthorizedAccount[]>([
-    { id: "acc-a", role: "actor_a", email: "alice@test.local", username: "alice_qa" },
-    { id: "acc-b", role: "actor_b", email: "bob@test.local", username: "bob_qa" },
-  ]);
+  const [accounts, setAccounts] = useState<AuthorizedAccount[]>([]);
   const [newAccRole, setNewAccRole] = useState<"actor_a" | "actor_b">("actor_a");
   const [newAccEmail, setNewAccEmail] = useState("");
   const [newAccUsername, setNewAccUsername] = useState("");
@@ -75,13 +66,13 @@ export default function NewEngagementWizardPage() {
   const [maxConcurrency, setMaxConcurrency] = useState(12);
   const [cbThreshold, setCbThreshold] = useState(5);
   const [maxParallelHunters, setMaxParallelHunters] = useState(3);
-  const [egressMode, setEgressMode] = useState<EgressMode>("burp_live");
-  const [burpUpstreamUrl, setBurpUpstreamUrl] = useState("http://host.docker.internal:8080");
+  const [egressMode, setEgressMode] = useState<EgressMode>("headless_saas");
+  const [burpUpstreamUrl, setBurpUpstreamUrl] = useState("");
 
   // Step 3: Stage/Role Hybrid Model & Custom Objective Studio
   const [stageConfigs, setStageConfigs] = useState<StageConfigItem[]>(DEFAULT_STAGE_CONFIGS);
 
-  // Submission
+  // Submission & errors
   const [validationError, setValidationError] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
 
@@ -96,25 +87,35 @@ export default function NewEngagementWizardPage() {
     if (!rawDump.trim()) return;
     setParsing(true);
     setParseMessage(null);
-    const res = await parseProgramIngest({
-      name: name.trim() || undefined,
-      program_source: programSource,
-      raw_text: rawDump,
-    });
-    if (res.live && res.data.engagement_id) {
-      setIngestedEngagementId(res.data.engagement_id);
+    setValidationError(null);
+    try {
+      const res = await parseProgramIngest({
+        name: name.trim() || undefined,
+        program_source: programSource,
+        raw_text: rawDump,
+      });
+      if (res.engagement_id) {
+        setIngestedEngagementId(res.engagement_id);
+      }
+      if (!name.trim() && res.extracted_name) {
+        setName(res.extracted_name);
+      }
+      setInScopeText(res.in_scope_domains.join("\n"));
+      setNakedDomains(res.in_scope_domains.join("\n"));
+      setOutOfScopeText(res.out_of_scope_domains.join("\n"));
+      setParseMessage(
+        t("wizard.parsedSuccess", {
+          inCount: res.in_scope_domains.length,
+          outCount: res.out_of_scope_domains.length,
+          rulesCount: res.rules_count,
+        })
+      );
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setValidationError(t("wizard.parseError", { detail }));
+    } finally {
+      setParsing(false);
     }
-    setInScopeText(res.data.in_scope_domains.join("\n"));
-    setNakedDomains(res.data.in_scope_domains.join("\n"));
-    setOutOfScopeText(res.data.out_of_scope_domains.join("\n"));
-    setParseMessage(
-      t("wizard.parsedSuccess", {
-        inCount: res.data.in_scope_domains.length,
-        outCount: res.data.out_of_scope_domains.length,
-        rulesCount: res.data.rules_count,
-      })
-    );
-    setParsing(false);
   };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -183,6 +184,7 @@ export default function NewEngagementWizardPage() {
 
   const handleLaunch = async () => {
     setLaunching(true);
+    setValidationError(null);
     const inScope = inScopeText
       .split(/\r?\n|,/)
       .map((s) => s.trim())
@@ -192,27 +194,33 @@ export default function NewEngagementWizardPage() {
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const res = await createAndStartEngagement({
-      existing_engagement_id: ingestedEngagementId,
-      name: name.trim(),
-      program_source: programSource,
-      raw_program_dump: rawDump,
-      in_scope_domains: inScope,
-      out_of_scope_domains: outScope,
-      authorized_test_accounts: accounts,
-      identity_firewall_enabled: identityFirewallEnabled,
-      auth_rate_cap_per_min: authRateCap,
-      max_rps: maxRps,
-      max_concurrency: maxConcurrency,
-      circuit_breaker_threshold: cbThreshold,
-      max_parallel_hunters: maxParallelHunters,
-      allow_local_lab: allowLocalLab,
-      egress_mode: egressMode,
-      burp_upstream_url: egressMode === "burp_live" ? burpUpstreamUrl : undefined,
-      uploaded_artifact_names: uploadedFiles,
-      stage_configs: stageConfigs,
-    });
-    router.push(`/engagements/${res.data.id}`);
+    try {
+      const res = await createAndStartEngagement({
+        existing_engagement_id: ingestedEngagementId,
+        name: name.trim(),
+        program_source: programSource,
+        raw_program_dump: rawDump,
+        in_scope_domains: inScope,
+        out_of_scope_domains: outScope,
+        authorized_test_accounts: accounts,
+        identity_firewall_enabled: identityFirewallEnabled,
+        auth_rate_cap_per_min: authRateCap,
+        max_rps: maxRps,
+        max_concurrency: maxConcurrency,
+        circuit_breaker_threshold: cbThreshold,
+        max_parallel_hunters: maxParallelHunters,
+        allow_local_lab: allowLocalLab,
+        egress_mode: egressMode,
+        burp_upstream_url: egressMode === "burp_live" ? burpUpstreamUrl.trim() : undefined,
+        uploaded_artifact_names: uploadedFiles,
+        stage_configs: stageConfigs,
+      });
+      router.push(`/engagements/${res.id}`);
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setValidationError(t("wizard.launchError", { detail }));
+      setLaunching(false);
+    }
   };
 
   return (
@@ -272,7 +280,7 @@ export default function NewEngagementWizardPage() {
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder={t("wizard.engagementNamePlaceholder")}
-                  className="w-full px-3.5 py-2.5 rounded-lg bg-obsidian-root border border-obsidian-border text-sm text-white focus:border-tactical-cyan focus:outline-none"
+                  className="w-full px-3.5 py-2.5 rounded-lg bg-obsidian-root border border-obsidian-border text-sm text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
                 />
               </div>
 
@@ -346,7 +354,7 @@ export default function NewEngagementWizardPage() {
                     setInScopeText(e.target.value);
                   }}
                   placeholder={t("wizard.nakedDomainsPlaceholder")}
-                  className="w-full p-3.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+                  className="w-full p-3.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
                 />
               </div>
 
@@ -406,7 +414,7 @@ export default function NewEngagementWizardPage() {
                   value={inScopeText}
                   onChange={(e) => setInScopeText(e.target.value)}
                   placeholder={t("wizard.inScopePlaceholder")}
-                  className="w-full p-3 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+                  className="w-full p-3 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
                 />
               </div>
 
@@ -419,7 +427,7 @@ export default function NewEngagementWizardPage() {
                   value={outOfScopeText}
                   onChange={(e) => setOutOfScopeText(e.target.value)}
                   placeholder={t("wizard.outOfScopePlaceholder")}
-                  className="w-full p-3 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-crimson focus:outline-none"
+                  className="w-full p-3 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-tactical-crimson focus:outline-none"
                 />
               </div>
 
@@ -479,13 +487,13 @@ export default function NewEngagementWizardPage() {
                   value={newAccEmail}
                   onChange={(e) => setNewAccEmail(e.target.value)}
                   placeholder={t("wizard.accountEmailPlaceholder")}
-                  className="sm:col-span-4 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border text-xs font-mono text-white"
+                  className="sm:col-span-4 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border text-xs font-mono text-white placeholder:text-slate-600"
                 />
                 <input
                   value={newAccUsername}
                   onChange={(e) => setNewAccUsername(e.target.value)}
                   placeholder={t("wizard.accountUsernamePlaceholder")}
-                  className="sm:col-span-3 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border text-xs font-mono text-white"
+                  className="sm:col-span-3 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border text-xs font-mono text-white placeholder:text-slate-600"
                 />
                 <button
                   type="button"
@@ -497,34 +505,42 @@ export default function NewEngagementWizardPage() {
                 </button>
               </div>
 
-              <div className="grid sm:grid-cols-2 gap-2.5">
-                {accounts.map((acc) => (
-                  <div
-                    key={acc.id}
-                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-obsidian-root border border-obsidian-border"
-                  >
-                    <div className="min-w-0">
-                      <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-tactical-cyan/15 text-tactical-cyan mr-2">
-                        {acc.role === "actor_a" ? t("wizard.accountRoleA") : t("wizard.accountRoleB")}
-                      </span>
-                      <span className="text-xs font-mono text-white">{acc.email}</span>
-                      {acc.username && (
-                        <span className="ml-2 text-xs font-mono text-slate-500">
-                          ({acc.username})
-                        </span>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setAccounts((prev) => prev.filter((a) => a.id !== acc.id))}
-                      aria-label={t("common.remove")}
-                      className="text-slate-500 hover:text-tactical-crimson"
+              {accounts.length === 0 ? (
+                <div className="p-4 rounded-lg bg-obsidian-root/70 border border-dashed border-obsidian-border text-xs font-mono text-slate-500">
+                  {t("wizard.authAccountsEmpty")}
+                </div>
+              ) : (
+                <div className="grid sm:grid-cols-2 gap-2.5">
+                  {accounts.map((acc) => (
+                    <div
+                      key={acc.id}
+                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-obsidian-root border border-obsidian-border"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
+                      <div className="min-w-0">
+                        <span className="text-[10px] font-mono uppercase px-1.5 py-0.5 rounded bg-tactical-cyan/15 text-tactical-cyan mr-2">
+                          {acc.role === "actor_a"
+                            ? t("wizard.accountRoleA")
+                            : t("wizard.accountRoleB")}
+                        </span>
+                        <span className="text-xs font-mono text-white">{acc.email}</span>
+                        {acc.username && (
+                          <span className="ml-2 text-xs font-mono text-slate-500">
+                            ({acc.username})
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setAccounts((prev) => prev.filter((a) => a.id !== acc.id))}
+                        aria-label={t("common.remove")}
+                        className="text-slate-500 hover:text-tactical-crimson"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {/* Anti-DoS Sliders & Egress Mode */}
@@ -671,7 +687,8 @@ export default function NewEngagementWizardPage() {
                     <input
                       value={burpUpstreamUrl}
                       onChange={(e) => setBurpUpstreamUrl(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-tactical-cyan"
+                      placeholder={t("wizard.burpUpstreamPlaceholder")}
+                      className="w-full px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-tactical-cyan placeholder:text-slate-600"
                     />
                   </div>
                 )}

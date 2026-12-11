@@ -14,11 +14,13 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
-import { DEMO_DASHBOARD } from "@/lib/demo-data";
+import type { EngagementSummary } from "@/lib/types";
 
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
+  engagements?: EngagementSummary[];
+  activeEngagementId?: string;
 }
 
 interface PaletteItem {
@@ -30,13 +32,19 @@ interface PaletteItem {
   icon: React.ReactNode;
 }
 
-export function CommandPalette({ open, onClose }: CommandPaletteProps) {
+export function CommandPalette({
+  open,
+  onClose,
+  engagements = [],
+  activeEngagementId,
+}: CommandPaletteProps) {
   const router = useRouter();
   const { t } = useI18n();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const items = useMemo<PaletteItem[]>(() => {
+    const primaryEngId = activeEngagementId || engagements[0]?.id;
     const navItems: PaletteItem[] = [
       {
         id: "nav-dashboard",
@@ -54,22 +62,26 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
         href: "/engagements/new",
         icon: <PlusCircle className="h-4 w-4 text-tactical-emerald" />,
       },
-      {
-        id: "nav-mission",
-        group: "navigation",
-        label: t("commandPalette.actionInspectMission"),
-        sublabel: `/engagements/${DEMO_DASHBOARD.engagements[0].id}`,
-        href: `/engagements/${DEMO_DASHBOARD.engagements[0].id}`,
-        icon: <Activity className="h-4 w-4 text-tactical-indigo" />,
-      },
-      {
-        id: "nav-findings",
-        group: "navigation",
-        label: t("commandPalette.actionViewFindings"),
-        sublabel: `/engagements/${DEMO_DASHBOARD.engagements[0].id}/findings`,
-        href: `/engagements/${DEMO_DASHBOARD.engagements[0].id}/findings`,
-        icon: <ShieldCheck className="h-4 w-4 text-tactical-emerald" />,
-      },
+      ...(primaryEngId
+        ? [
+            {
+              id: "nav-mission",
+              group: "navigation" as const,
+              label: t("commandPalette.actionInspectMission"),
+              sublabel: `/engagements/${primaryEngId}`,
+              href: `/engagements/${primaryEngId}`,
+              icon: <Activity className="h-4 w-4 text-tactical-indigo" />,
+            },
+            {
+              id: "nav-findings",
+              group: "navigation" as const,
+              label: t("commandPalette.actionViewFindings"),
+              sublabel: `/engagements/${primaryEngId}/findings`,
+              href: `/engagements/${primaryEngId}/findings`,
+              icon: <ShieldCheck className="h-4 w-4 text-tactical-emerald" />,
+            },
+          ]
+        : []),
       {
         id: "nav-vault",
         group: "actions",
@@ -88,7 +100,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
       },
     ];
 
-    const engagementItems: PaletteItem[] = DEMO_DASHBOARD.engagements.map((eng) => ({
+    const engagementItems: PaletteItem[] = engagements.map((eng) => ({
       id: `eng-${eng.id}`,
       group: "engagements",
       label: eng.name,
@@ -98,7 +110,7 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
     }));
 
     return [...navItems, ...engagementItems];
-  }, [t]);
+  }, [t, engagements, activeEngagementId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

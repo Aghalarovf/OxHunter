@@ -275,11 +275,12 @@ export interface VaultEntry {
 }
 
 export interface BridgeServiceStatus {
-  id: "safety_proxy" | "burp_proxy" | "oxburp_stream" | "burp_mcp";
+  id: "safety_proxy" | "sandbox_executor" | "burp_proxy" | "oxburp_stream" | "burp_mcp";
   status: "online" | "offline" | "degraded";
   endpoint: string;
   detail: string;
   latency_ms?: number;
+  tools?: Record<string, boolean>;
 }
 
 export interface IngestParseResult {

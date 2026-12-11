@@ -117,6 +117,8 @@ services:
       OXBURP_LIVE_DIR: "/mnt/oxburp-live"
       SANDBOX_IMAGE: "${SANDBOX_IMAGE:-oxhunter/verumx-runner:latest}"
       SANDBOX_NETWORK: "oxhunter_sandbox_net"
+      SANDBOX_EXECUTOR_URL: "${SANDBOX_EXECUTOR_URL:-http://verumx-runner:9000}"
+      SANDBOX_EXEC_TOKEN: "${SANDBOX_EXEC_TOKEN:-oxhunter-dev-sandbox-token-change-me}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
@@ -140,6 +142,8 @@ services:
         condition: service_healthy
       safety-proxy:
         condition: service_healthy
+      verumx-runner:
+        condition: service_healthy
     healthcheck:
       test:
         [
@@ -154,6 +158,7 @@ services:
       start_period: 10s
     networks:
       - oxhunter_control_net
+      - oxhunter_sandbox_net
 
   web:
     build:
@@ -186,10 +191,10 @@ services:
       dockerfile: sandboxes/verumx-runner/Dockerfile
     image: ${SANDBOX_IMAGE:-oxhunter/verumx-runner:latest}
     container_name: oxhunter-verumx-runner
-    profiles:
-      - sandbox
+    restart: unless-stopped
     # Attached ONLY to oxhunter_sandbox_net (internal: true).
-    # ZERO direct internet access: all HTTP/HTTPS egress MUST transit safety-proxy:8888.
+    # ZERO direct internet access and ZERO host ports published:
+    # all HTTP/HTTPS egress MUST transit safety-proxy:8888; reachable internally by `api` on :9000.
     networks:
       - oxhunter_sandbox_net
     environment:
@@ -201,6 +206,10 @@ services:
       VERUMX8_PROXY: "http://safety-proxy:8888"
       NO_PROXY: ""
       no_proxy: ""
+      SANDBOX_EXEC_HOST: "0.0.0.0"
+      SANDBOX_EXEC_PORT: "9000"
+      SANDBOX_EXEC_TOKEN: "${SANDBOX_EXEC_TOKEN:-oxhunter-dev-sandbox-token-change-me}"
+      ENGAGEMENTS_DIR: "/workspace/engagements"
       OXHUNTER_ENGAGEMENT_ID: "${OXHUNTER_ENGAGEMENT_ID:-default}"
     volumes:
       - ./engagements:/workspace/engagements
@@ -211,6 +220,18 @@ services:
     pids_limit: 256
     mem_limit: 2g
     cpus: 2.0
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import os, urllib.request; req = urllib.request.Request('http://127.0.0.1:9000/health', headers={'X-OxHunter-Sandbox-Token': os.environ.get('SANDBOX_EXEC_TOKEN', '')}); urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=3)"
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
     depends_on:
       safety-proxy:
         condition: service_healthy

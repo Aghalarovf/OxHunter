@@ -245,6 +245,7 @@ else
                     add_service "safety-proxy"
                     add_service "api"
                     add_service "web"
+                    REBUILD_SANDBOX=1
                     ;;
             esac
         done <<< "$CHANGED_FILES"
@@ -259,8 +260,8 @@ else
     fi
 
     if [[ "$REBUILD_SANDBOX" -eq 1 ]]; then
-        echo "[INFO] Rebuilding isolated sandbox image (verumx-runner)..."
-        "${COMPOSE_CMD[@]}" --profile sandbox build verumx-runner
+        echo "[INFO] Rebuilding & restarting isolated sandbox executor (verumx-runner)..."
+        "${COMPOSE_CMD[@]}" up -d --build verumx-runner
     fi
 
     # Run Alembic migrations safely if api container is running

@@ -108,6 +108,19 @@ export function AttackSurfaceGraph({ graph }: { graph: SurfaceGraphData }) {
     [graph.edges]
   );
 
+  if (graph.nodes.length === 0) {
+    return (
+      <div className="p-12 rounded-xl tactical-card text-center space-y-2">
+        <div className="font-display text-base font-semibold text-white">
+          {t("mission.graphEmptyTitle")}
+        </div>
+        <p className="text-xs text-slate-400 max-w-md mx-auto">
+          {t("mission.graphEmptyDesc")}
+        </p>
+      </div>
+    );
+  }
+
   return (
     <div className="grid xl:grid-cols-12 gap-4">
       <div className="xl:col-span-9 rounded-xl tactical-card overflow-hidden">

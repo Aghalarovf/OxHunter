@@ -183,6 +183,7 @@ if ($NoRestart) {
                 [void]$Services.Add("safety-proxy")
                 [void]$Services.Add("api")
                 [void]$Services.Add("web")
+                $RebuildSandbox = $true
             }
         }
     }
@@ -198,9 +199,9 @@ if ($NoRestart) {
     }
 
     if ($RebuildSandbox) {
-        Write-Host "[INFO] Rebuilding isolated sandbox image (verumx-runner)..."
-        & docker compose --profile sandbox build verumx-runner
-        if ($LASTEXITCODE -ne 0) { throw "Sandbox image build failed." }
+        Write-Host "[INFO] Rebuilding & restarting isolated sandbox executor (verumx-runner)..."
+        & docker compose up -d --build verumx-runner
+        if ($LASTEXITCODE -ne 0) { throw "Sandbox executor rebuild failed." }
     }
 
     $RunningServices = & docker compose ps --status running --services 2>$null

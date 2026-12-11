@@ -5,43 +5,55 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  AlertTriangle,
   Command,
   Globe,
   LayoutDashboard,
   LogOut,
   PlusCircle,
   Radio,
+  RefreshCw,
   Settings,
   ShieldCheck,
 } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
-import { clearAuthSession, getStoredUser } from "@/lib/api";
-import type { AuthUser } from "@/lib/types";
-import { DEMO_ENGAGEMENT_DETAIL } from "@/lib/demo-data";
+import { clearAuthSession, getStoredToken, getStoredUser } from "@/lib/api";
+import type { AuthUser, EngagementSummary } from "@/lib/types";
 import { BrandMark } from "./BrandMark";
 import { CommandPalette } from "./CommandPalette";
 import { cn } from "@/lib/utils";
 
 interface AppShellProps {
   children: React.ReactNode;
-  apiLive?: boolean;
+  apiError?: string | null;
+  onRetry?: () => void;
   activeEngagementId?: string;
+  engagements?: EngagementSummary[];
 }
 
 export function AppShell({
   children,
-  apiLive = false,
-  activeEngagementId = DEMO_ENGAGEMENT_DETAIL.id,
+  apiError = null,
+  onRetry,
+  activeEngagementId,
+  engagements = [],
 }: AppShellProps) {
   const pathname = usePathname();
   const router = useRouter();
   const { t, locale, setLocale, availableLocales } = useI18n();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [user, setUser] = useState<AuthUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
 
   useEffect(() => {
+    const token = getStoredToken();
+    if (!token) {
+      router.replace("/login");
+      return;
+    }
     setUser(getStoredUser());
-  }, []);
+    setAuthReady(true);
+  }, [router]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -53,6 +65,8 @@ export function AppShell({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const primaryEngId = activeEngagementId || engagements[0]?.id;
 
   const navItems = [
     {
@@ -67,21 +81,25 @@ export function AppShell({
       icon: PlusCircle,
       active: pathname === "/engagements/new",
     },
-    {
-      href: `/engagements/${activeEngagementId}`,
-      label: t("nav.liveMission"),
-      icon: Activity,
-      active:
-        pathname.startsWith("/engagements/") &&
-        pathname !== "/engagements/new" &&
-        !pathname.endsWith("/findings"),
-    },
-    {
-      href: `/engagements/${activeEngagementId}/findings`,
-      label: t("nav.verifiedFindings"),
-      icon: ShieldCheck,
-      active: pathname.endsWith("/findings"),
-    },
+    ...(primaryEngId
+      ? [
+          {
+            href: `/engagements/${primaryEngId}`,
+            label: t("nav.liveMission"),
+            icon: Activity,
+            active:
+              pathname.startsWith("/engagements/") &&
+              pathname !== "/engagements/new" &&
+              !pathname.endsWith("/findings"),
+          },
+          {
+            href: `/engagements/${primaryEngId}/findings`,
+            label: t("nav.verifiedFindings"),
+            icon: ShieldCheck,
+            active: pathname.endsWith("/findings"),
+          },
+        ]
+      : []),
     {
       href: "/settings",
       label: t("nav.settingsVault"),
@@ -92,8 +110,16 @@ export function AppShell({
 
   const handleSignOut = () => {
     clearAuthSession();
-    router.push("/login");
+    router.replace("/login");
   };
+
+  if (!authReady) {
+    return (
+      <div className="min-h-screen flex items-center justify-center bg-obsidian-root text-slate-400 font-mono text-xs">
+        <span>{t("app.authChecking")}</span>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-obsidian-root text-slate-100">
@@ -150,9 +176,9 @@ export function AppShell({
             <div className="text-xs font-medium text-slate-200 truncate">
               {user?.full_name || t("nav.operatorRole")}
             </div>
-            <div className="text-[11px] font-mono text-slate-500 truncate">
-              {user?.email || "operator@oxhunter.sec"}
-            </div>
+            {user?.email && (
+              <div className="text-[11px] font-mono text-slate-500 truncate">{user.email}</div>
+            )}
           </div>
           <button
             type="button"
@@ -177,18 +203,13 @@ export function AppShell({
             <div
               className={cn(
                 "inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-xs font-mono",
-                apiLive
-                  ? "bg-tactical-emerald/10 text-tactical-emerald border-tactical-emerald/35"
-                  : "bg-tactical-cyan/10 text-tactical-cyan border-tactical-cyan/35"
+                apiError
+                  ? "bg-tactical-crimson/15 text-tactical-crimson border-tactical-crimson/40"
+                  : "bg-tactical-emerald/10 text-tactical-emerald border-tactical-emerald/35"
               )}
             >
-              <Radio className="h-3.5 w-3.5 animate-pulse" />
-              <span>{apiLive ? t("app.liveConnected") : t("app.previewMode")}</span>
-            </div>
-
-            <div className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-obsidian-border bg-obsidian-card text-xs font-mono text-slate-300">
-              <span className="h-1.5 w-1.5 rounded-full bg-tactical-emerald" />
-              <span>{t("app.burpLive")}</span>
+              <Radio className={cn("h-3.5 w-3.5", !apiError && "animate-pulse")} />
+              <span>{apiError ? t("app.apiOffline") : t("app.liveConnected")}</span>
             </div>
           </div>
 
@@ -224,17 +245,34 @@ export function AppShell({
           </div>
         </header>
 
-        {!apiLive && (
-          <div className="px-4 lg:px-6 py-2 bg-tactical-cyan/8 border-b border-tactical-cyan/25 text-xs text-cyan-200/90 font-mono flex items-center justify-between gap-2">
-            <span>{t("app.previewBanner")}</span>
-            <span className="hidden sm:inline text-slate-400">{t("app.shortcutsHint")}</span>
+        {apiError && (
+          <div className="px-4 lg:px-6 py-2.5 bg-tactical-crimson/12 border-b border-tactical-crimson/40 text-xs text-rose-200 font-mono flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-tactical-crimson shrink-0" />
+              <span>{t("app.apiErrorBanner", { detail: apiError })}</span>
+            </div>
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-tactical-crimson/20 hover:bg-tactical-crimson/35 border border-tactical-crimson/50 text-white text-xs"
+              >
+                <RefreshCw className="h-3 w-3" />
+                <span>{t("app.retryConnection")}</span>
+              </button>
+            )}
           </div>
         )}
 
         <main className="flex-1 p-4 lg:p-6 max-w-[1600px] w-full mx-auto">{children}</main>
       </div>
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        engagements={engagements}
+        activeEngagementId={primaryEngId}
+      />
     </div>
   );
 }
