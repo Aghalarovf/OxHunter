@@ -5,9 +5,12 @@ import Link from "next/link";
 import {
   Activity,
   AlertOctagon,
+  AlertTriangle,
+  CheckCircle2,
   Cpu,
   GitBranch,
   Grid3X3,
+  Loader2,
   Pause,
   Play,
   Radio,
@@ -18,6 +21,7 @@ import {
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { AttackSurfaceGraph } from "@/components/mission/AttackSurfaceGraph";
 import { CoverageAuthMatrix } from "@/components/mission/CoverageAuthMatrix";
@@ -30,6 +34,7 @@ import {
   createEngagementWebSocket,
   fetchEngagementBundle,
   injectLiveObjective,
+  parseReasoningEvent,
   switchEngagementStep,
 } from "@/lib/api";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
@@ -75,81 +80,64 @@ export default function LiveMissionControlPage({
   const [notice, setNotice] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [killModalOpen, setKillModalOpen] = useState(false);
+  const [expandedRawIds, setExpandedRawIds] = useState<Record<string, boolean>>({});
+  const [lastStopReason, setLastStopReason] = useState<string | null>(null);
 
-  const loadMission = useCallback(async () => {
-    setLoading(true);
-    setApiError(null);
-    try {
-      const bundle = await fetchEngagementBundle(id);
-      setDetail(bundle.detail);
-      setWaves(bundle.waves);
-      setReasoning(bundle.reasoning);
-      setGraph(bundle.graph);
-      setMatrix(bundle.matrix);
-      setTraffic(bundle.traffic);
-      setJsFiles(bundle.oxburpJs);
-      setSessions(bundle.sessions);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setApiError(
-          err.unreachable
-            ? t("common.apiUnreachable", { url: err.detail })
-            : err.detail
-        );
-      } else {
-        setApiError(t("auth.errorApiUnreachable"));
+  const loadMission = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      setApiError(null);
+      try {
+        const bundle = await fetchEngagementBundle(id);
+        setDetail(bundle.detail);
+        setWaves(bundle.waves);
+        setReasoning(bundle.reasoning);
+        setGraph(bundle.graph);
+        setMatrix(bundle.matrix);
+        setTraffic(bundle.traffic);
+        setJsFiles(bundle.oxburpJs);
+        setSessions(bundle.sessions);
+        if (bundle.detail.latest_run_error) {
+          setLastStopReason(bundle.detail.latest_run_error);
+        }
+      } catch (err) {
+        if (!silent) {
+          if (err instanceof ApiError) {
+            setApiError(
+              err.unreachable
+                ? t("common.apiUnreachable", { url: err.detail })
+                : err.detail
+            );
+          } else {
+            setApiError(t("auth.errorApiUnreachable"));
+          }
+          setDetail(null);
+        }
+      } finally {
+        if (!silent) setLoading(false);
       }
-      setDetail(null);
-    } finally {
-      setLoading(false);
-    }
-  }, [id, t]);
+    },
+    [id, t]
+  );
 
   useEffect(() => {
-    void loadMission();
+    void loadMission(false);
+
+    const poll = setInterval(() => {
+      void loadMission(true);
+    }, 4000);
 
     const disconnect = createEngagementWebSocket(
       id,
       (payload) => {
         const evType = String(payload.type || "");
         const body = (payload.payload as Record<string, unknown> | undefined) || payload;
-        const msg =
-          typeof body.message === "string"
-            ? body.message
-            : typeof body.objective === "string"
-            ? body.objective
-            : typeof body.summary === "string"
-            ? body.summary
-            : typeof body.to === "string"
-            ? `${String(body.from || "")} -> ${body.to}`.trim()
-            : typeof body.state === "string"
-            ? `${evType}: ${body.state}`
-            : "";
-
-        if (msg) {
-          const nextEv: ReasoningEvent = {
-            id: String(payload.event_id || `ws-${Date.now()}`),
-            timestamp: new Date().toLocaleTimeString(),
-            agent: String(body.agent || body.worker_name || evType || "orchestrator"),
-            stage: (body.stage_role as StageRole) || "coordinator",
-            kind:
-              evType === "objective_injected"
-                ? "objective"
-                : evType === "finding_verified"
-                ? "finding"
-                : evType === "kill_switch"
-                ? "guardrail"
-                : "thought",
-            tool_name: evType || undefined,
-            message: msg,
-            status:
-              evType === "finding_verified"
-                ? "verified"
-                : evType === "kill_switch"
-                ? "blocked"
-                : "ok",
-          };
-          setReasoning((prev) => [nextEv, ...prev].slice(0, 80));
+        const parsedEv = parseReasoningEvent(payload);
+        if (parsedEv.message) {
+          setReasoning((prev) => {
+            if (prev.some((p) => p.id === parsedEv.id)) return prev;
+            return [parsedEv, ...prev].slice(0, 120);
+          });
         }
 
         if (evType === "coverage_update" && body) {
@@ -170,12 +158,21 @@ export default function LiveMissionControlPage({
           setDetail((prev) =>
             prev ? { ...prev, state: body.to as EngagementDetail["state"] } : prev
           );
+          if (typeof body.error === "string" && body.error.trim()) {
+            setLastStopReason(body.error.trim());
+          } else if (typeof body.reason === "string" && body.reason.trim()) {
+            setLastStopReason(body.reason.trim());
+          }
+        }
+        if (evType === "kill_switch" && typeof body.reason === "string") {
+          setLastStopReason(body.reason);
         }
       },
       (connected) => setWsLive(connected)
     );
 
     return () => {
+      clearInterval(poll);
       disconnect();
     };
   }, [id, loadMission]);
@@ -544,43 +541,216 @@ export default function LiveMissionControlPage({
               </span>
             </div>
 
-            <div className="flex-1 p-4 space-y-2.5 max-h-[340px] min-h-[200px] overflow-y-auto font-mono text-xs bg-[#080B12]">
+            {/* Live Scan Progress & Phase Stepper */}
+            {(() => {
+              const PIPELINE_PHASES = [
+                "SCOPE_COMPILE",
+                "STEP1_RECON",
+                "STEP1_AUTH_MAP",
+                "STEP1_WAVE_HUNT",
+                "STEP2_REPLAY_VERIFY",
+                "STEP2_CRITIC_GATE",
+                "REPORTING",
+              ] as const;
+              const isRunning = (PIPELINE_PHASES as readonly string[]).includes(detail.state);
+              const isCompleted = detail.state === "COMPLETED";
+              const isFailed = detail.state === "FAILED";
+              const activeIdx = PIPELINE_PHASES.indexOf(
+                detail.state as (typeof PIPELINE_PHASES)[number]
+              );
+              const stopDetail = detail.latest_run_error || lastStopReason;
+
+              return (
+                <div className="px-4 py-3 border-b border-obsidian-border bg-[#0A0F1A] space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono">
+                    <div className="flex items-center gap-2">
+                      {isRunning ? (
+                        <Loader2 className="h-3.5 w-3.5 text-tactical-cyan animate-spin shrink-0" />
+                      ) : isCompleted ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-tactical-emerald shrink-0" />
+                      ) : isFailed || isKilled ? (
+                        <AlertOctagon className="h-3.5 w-3.5 text-tactical-crimson shrink-0" />
+                      ) : (
+                        <Pause className="h-3.5 w-3.5 text-tactical-amber shrink-0" />
+                      )}
+                      <span
+                        className={cn(
+                          "font-semibold",
+                          isRunning
+                            ? "text-tactical-cyan"
+                            : isCompleted
+                            ? "text-tactical-emerald"
+                            : isFailed || isKilled
+                            ? "text-tactical-crimson"
+                            : "text-tactical-amber"
+                        )}
+                      >
+                        {isRunning
+                          ? t("mission.scanStatusRunning")
+                          : isCompleted
+                          ? t("mission.scanStatusCompleted")
+                          : isFailed
+                          ? t("mission.scanStatusFailed")
+                          : isKilled
+                          ? t("mission.scanStatusKilled")
+                          : t("mission.scanStatusPaused")}
+                      </span>
+                    </div>
+                    <span className="text-slate-400">
+                      {t("mission.scanCurrentPhase", {
+                        phase: tDynamic(`status.${detail.state}`),
+                      })}
+                    </span>
+                  </div>
+
+                  {/* 7-Phase Pipeline Pills */}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {PIPELINE_PHASES.map((phase, idx) => {
+                      const done = isCompleted || (activeIdx > -1 && idx < activeIdx);
+                      const current = activeIdx === idx;
+                      return (
+                        <span
+                          key={phase}
+                          className={cn(
+                            "px-2 py-0.5 rounded text-[10px] font-mono border transition-colors",
+                            current
+                              ? "bg-tactical-cyan/20 text-tactical-cyan border-tactical-cyan/60 animate-pulse font-semibold"
+                              : done
+                              ? "bg-tactical-emerald/12 text-tactical-emerald border-tactical-emerald/35"
+                              : "bg-obsidian-root text-slate-500 border-obsidian-border"
+                          )}
+                        >
+                          {tDynamic(`status.${phase}`)}
+                        </span>
+                      );
+                    })}
+                  </div>
+
+                  {/* Failure / Stop / Zero-Endpoint Diagnostic Banner */}
+                  {(isFailed || isKilled) && stopDetail && (
+                    <div className="p-2.5 rounded-lg bg-tactical-crimson/12 border border-tactical-crimson/45 text-xs font-mono text-rose-200 flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-tactical-crimson shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-semibold text-tactical-crimson">
+                          {t("mission.scanErrorReasonTitle")}
+                        </div>
+                        <div className="mt-0.5 break-words">{stopDetail}</div>
+                      </div>
+                    </div>
+                  )}
+
+                  {isPaused && (
+                    <div className="p-2.5 rounded-lg bg-tactical-amber/10 border border-tactical-amber/35 text-xs font-mono text-amber-200">
+                      {t("mission.scanPausedHint")}
+                    </div>
+                  )}
+
+                  {isCompleted && detail.coverage.mapped === 0 && detail.verified_findings === 0 && (
+                    <div className="p-2.5 rounded-lg bg-tactical-amber/10 border border-tactical-amber/35 text-xs font-mono text-amber-200 flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-tactical-amber shrink-0 mt-0.5" />
+                      <span>{t("mission.scanZeroEndpointsHint")}</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
+
+            <div className="flex-1 p-4 space-y-3 max-h-[480px] min-h-[240px] overflow-y-auto bg-[#080B12]">
               {reasoning.length === 0 ? (
-                <div className="h-full flex items-center justify-center py-12 text-slate-500">
+                <div className="h-full flex items-center justify-center py-12 font-mono text-xs text-slate-500">
                   {t("mission.reasoningStreamEmpty")}
                 </div>
               ) : (
-                reasoning.map((ev) => (
-                  <div
-                    key={ev.id}
-                    className={cn(
-                      "p-3 rounded-lg border",
-                      ev.status === "blocked"
-                        ? "bg-tactical-violet/10 border-tactical-violet/45"
-                        : ev.status === "verified"
-                        ? "bg-tactical-emerald/10 border-tactical-emerald/40"
-                        : ev.kind === "objective"
-                        ? "bg-tactical-cyan/10 border-tactical-cyan/45"
-                        : "bg-obsidian-card border-obsidian-border"
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center gap-2 text-[11px] mb-1">
-                      <span className="text-slate-500">{ev.timestamp}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-obsidian-root text-tactical-cyan">
-                        {ev.agent}
-                      </span>
-                      {ev.tool_name && (
-                        <span className="px-1.5 py-0.5 rounded bg-obsidian-elevated text-indigo-300">
-                          {ev.tool_name}
-                        </span>
+                reasoning.map((ev) => {
+                  const showRaw = Boolean(expandedRawIds[ev.id]);
+                  return (
+                    <div
+                      key={ev.id}
+                      className={cn(
+                        "p-3.5 rounded-lg border space-y-2",
+                        ev.status === "error"
+                          ? "bg-tactical-crimson/10 border-tactical-crimson/50"
+                          : ev.status === "blocked"
+                          ? "bg-tactical-violet/10 border-tactical-violet/45"
+                          : ev.status === "verified"
+                          ? "bg-tactical-emerald/10 border-tactical-emerald/40"
+                          : ev.kind === "objective"
+                          ? "bg-tactical-cyan/10 border-tactical-cyan/45"
+                          : ev.kind === "phase"
+                          ? "bg-[#0C1220] border-obsidian-borderStrong"
+                          : "bg-obsidian-card border-obsidian-border"
                       )}
-                      {ev.status === "blocked" && (
-                        <ShieldAlert className="h-3.5 w-3.5 text-tactical-violet" />
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-slate-500">{ev.timestamp}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-tactical-cyan font-semibold">
+                            {tDynamic(`roles.${ev.stage}`)}
+                          </span>
+                          {ev.tool_name && (
+                            <span className="px-1.5 py-0.5 rounded bg-obsidian-elevated text-indigo-300">
+                              {ev.tool_name}
+                            </span>
+                          )}
+                          {ev.provider && ev.model && (
+                            <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
+                              {ev.provider}/{ev.model}
+                            </span>
+                          )}
+                          {typeof ev.tokens === "number" && ev.tokens > 0 && (
+                            <span className="text-slate-400">
+                              {formatCompactNumber(ev.tokens)} {t("common.tokensUnit")}
+                              {typeof ev.cost_usd === "number" && ev.cost_usd > 0
+                                ? ` · ${formatCurrency(ev.cost_usd)}`
+                                : ""}
+                            </span>
+                          )}
+                          {typeof ev.exit_code === "number" && (
+                            <span
+                              className={cn(
+                                "px-1.5 py-0.5 rounded border",
+                                ev.exit_code === 0
+                                  ? "bg-tactical-emerald/12 border-tactical-emerald/35 text-tactical-emerald"
+                                  : "bg-tactical-crimson/15 border-tactical-crimson/40 text-tactical-crimson"
+                              )}
+                            >
+                              {t("mission.eventExitCode", { code: ev.exit_code })}
+                            </span>
+                          )}
+                          {ev.status === "blocked" && (
+                            <ShieldAlert className="h-3.5 w-3.5 text-tactical-violet" />
+                          )}
+                        </div>
+
+                        {ev.raw_json && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExpandedRawIds((prev) => ({ ...prev, [ev.id]: !prev[ev.id] }))
+                            }
+                            className="px-1.5 py-0.5 rounded bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-[10px] text-slate-400 hover:text-slate-200 transition-colors"
+                          >
+                            {t("mission.eventRawToggle")}
+                          </button>
+                        )}
+                      </div>
+
+                      {ev.command && (
+                        <div className="px-2.5 py-1.5 rounded bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-cyan-200 overflow-x-auto">
+                          $ {ev.command}
+                        </div>
+                      )}
+
+                      {showRaw && ev.raw_json ? (
+                        <pre className="p-2.5 rounded bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-slate-300 overflow-x-auto max-h-60">
+                          {ev.raw_json}
+                        </pre>
+                      ) : (
+                        <MarkdownMessage content={ev.message} />
                       )}
                     </div>
-                    <div className="text-slate-200 leading-relaxed">{ev.message}</div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
 

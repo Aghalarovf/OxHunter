@@ -823,6 +823,7 @@ export async function fetchEngagementBundle(id: string): Promise<EngagementMissi
     circuit_breaker_threshold: 5,
     allow_local_lab: Boolean(rawEng.allow_local_lab ?? false),
     burp_upstream_url: String(rawEng.burp_upstream_url || ""),
+    latest_run_error: latestRun?.error_message ? String(latestRun.error_message) : undefined,
     stage_configs: rawStages.map((s) => ({
       role: (s.stage_role as StageRole) || "coordinator",
       provider: (s.provider as LlmProvider) || "anthropic",
@@ -847,44 +848,7 @@ export async function fetchEngagementBundle(id: string): Promise<EngagementMissi
     };
   });
 
-  const reasoning: ReasoningEvent[] = rawEvents.map((ev, idx) => {
-    const evType = String(ev.type || "");
-    const body = (ev.payload as Record<string, unknown> | undefined) || ev;
-    const message =
-      typeof body.message === "string"
-        ? body.message
-        : typeof body.objective === "string"
-        ? body.objective
-        : typeof body.summary === "string"
-        ? body.summary
-        : typeof body.to === "string"
-        ? `${String(body.from || "")} -> ${body.to}`.trim()
-        : typeof ev.message === "string"
-        ? ev.message
-        : JSON.stringify(body);
-    return {
-      id: String(ev.event_id || ev.id || `ev-${idx}`),
-      timestamp: String(ev.timestamp || "").slice(11, 19) || "",
-      agent: String(body.agent || body.worker_name || evType || "orchestrator"),
-      stage: ((body.stage_role || ev.stage_role) as StageRole) || "coordinator",
-      kind:
-        evType === "objective_injected"
-          ? "objective"
-          : evType === "finding_verified"
-          ? "finding"
-          : evType === "kill_switch"
-          ? "guardrail"
-          : "thought",
-      tool_name: evType || undefined,
-      message,
-      status:
-        evType === "finding_verified"
-          ? "verified"
-          : evType === "kill_switch"
-          ? "blocked"
-          : "ok",
-    };
-  });
+  const reasoning: ReasoningEvent[] = rawEvents.map((ev, idx) => parseReasoningEvent(ev, idx));
 
   const graphNodesRaw = (rawGraph?.nodes as Array<Record<string, unknown>> | undefined) || [];
   const graphEdgesRaw = (rawGraph?.edges as Array<Record<string, unknown>> | undefined) || [];
@@ -992,6 +956,129 @@ export async function fetchEngagementBundle(id: string): Promise<EngagementMissi
   });
 
   return { detail, waves, reasoning, graph, matrix, traffic, oxburpJs, sessions };
+}
+
+export function parseReasoningEvent(
+  ev: Record<string, unknown>,
+  idx = 0
+): ReasoningEvent {
+  const evType = String(ev.type || "event");
+  const body = (ev.payload as Record<string, unknown> | undefined) || ev;
+  const stage = ((body.stage_role || ev.stage_role) as StageRole) || "coordinator";
+  const provider = typeof body.provider === "string" ? body.provider : undefined;
+  const model = typeof body.model === "string" ? body.model : undefined;
+  const tokens = typeof body.tokens === "number" ? body.tokens : undefined;
+  const cost_usd = typeof body.cost_usd === "number" ? body.cost_usd : undefined;
+  const exit_code = typeof body.exit_code === "number" ? body.exit_code : undefined;
+  const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : undefined;
+  const errStr = typeof body.error === "string" && body.error.trim() ? body.error.trim() : undefined;
+
+  const rawCmd = body.command || body.argv;
+  const command = Array.isArray(rawCmd)
+    ? rawCmd.map(String).join(" ")
+    : typeof rawCmd === "string"
+    ? rawCmd
+    : undefined;
+
+  let kind: ReasoningEvent["kind"] = "thought";
+  let status: ReasoningEvent["status"] = "ok";
+  let message = "";
+
+  if (evType === "agent_thought") {
+    kind = "thought";
+    message =
+      typeof body.thought === "string" && body.thought.trim()
+        ? body.thought.trim()
+        : typeof body.message === "string"
+        ? body.message
+        : JSON.stringify(body, null, 2);
+  } else if (evType === "state_transition") {
+    kind = errStr || body.to === "FAILED" ? "error" : "phase";
+    status = errStr || body.to === "FAILED" ? "error" : body.to === "KILLED" ? "blocked" : "ok";
+    const fromState = body.from ? String(body.from) : "START";
+    const toState = body.to ? String(body.to) : "UNKNOWN";
+    const extra = errStr || reason || "";
+    message = extra ? `**${fromState} → ${toState}** — ${extra}` : `**${fromState} → ${toState}**`;
+  } else if (evType === "coverage_update") {
+    kind = "phase";
+    const mapped = Number(body.mapped ?? 0);
+    const deep = Number(body.deep ?? 0);
+    const unknown = Number(body.unknown ?? 0);
+    message = `Surface coverage updated: **Mapped ${mapped}** · **Deep ${deep}** · **Unknown ${unknown}**`;
+  } else if (evType === "tool_exec" || evType === "tool_result" || command) {
+    kind = "tool";
+    const blocked = Boolean(body.blocked);
+    status = blocked ? "blocked" : exit_code && exit_code !== 0 ? "warning" : "ok";
+    const preview =
+      typeof body.stdout_preview === "string" && body.stdout_preview.trim()
+        ? body.stdout_preview.trim()
+        : typeof body.stderr_preview === "string" && body.stderr_preview.trim()
+        ? body.stderr_preview.trim()
+        : typeof body.summary === "string"
+        ? body.summary
+        : "";
+    message = preview || (command ? `Executed \`${command}\`` : "Sandbox tool execution completed.");
+  } else if (evType === "wave_update") {
+    kind = "tool";
+    const wName = String(body.worker_name || "wave-hunter");
+    const wStatus = String(body.status || "RUNNING");
+    const wPath = String(body.target_path || "/");
+    const wSummary = typeof body.summary === "string" ? ` — ${body.summary}` : "";
+    status = wStatus === "KILLED" ? "blocked" : wStatus === "FAILED" ? "error" : "ok";
+    message = `**${wName}** (\`${wStatus}\`) on \`${wPath}\`${wSummary}`;
+  } else if (evType === "objective_injected") {
+    kind = "objective";
+    message = String(body.objective || body.message || "");
+  } else if (evType === "finding_verified") {
+    kind = "finding";
+    status = "verified";
+    message = String(body.title || body.summary || body.message || "Verified finding promoted (SURVIVES)");
+  } else if (evType === "kill_switch") {
+    kind = "guardrail";
+    status = "blocked";
+    message = `**Emergency Kill-Switch:** ${reason || "Engagement terminated immediately."}`;
+  } else if (evType === "telemetry") {
+    kind = "phase";
+    const st = String(body.status || "updated");
+    const vf = body.verified_findings !== undefined ? Number(body.verified_findings) : undefined;
+    const ep = body.discovered_endpoints !== undefined ? Number(body.discovered_endpoints) : undefined;
+    const parts = [`Status: **${st}**`];
+    if (ep !== undefined) parts.push(`Discovered endpoints: **${ep}**`);
+    if (vf !== undefined) parts.push(`Verified findings: **${vf}**`);
+    message = parts.join(" · ");
+  } else {
+    message =
+      typeof body.message === "string"
+        ? body.message
+        : typeof body.summary === "string"
+        ? body.summary
+        : typeof ev.message === "string"
+        ? ev.message
+        : JSON.stringify(body, null, 2);
+  }
+
+  const tsRaw = String(ev.timestamp || "");
+  const timestamp = tsRaw.length >= 19 ? tsRaw.slice(11, 19) : tsRaw || new Date().toLocaleTimeString();
+
+  return {
+    id: String(ev.event_id || ev.id || `ev-${idx}-${Date.now()}`),
+    timestamp,
+    agent: String(body.worker_name || body.agent || (evType === "agent_thought" ? stage : evType)),
+    stage,
+    kind,
+    event_type: evType,
+    tool_name: command ? command.split(" ")[0] : evType !== "agent_thought" ? evType : undefined,
+    provider,
+    model,
+    tokens,
+    cost_usd,
+    command,
+    exit_code,
+    reason: errStr || reason,
+    message,
+    raw_json: JSON.stringify(body, null, 2),
+    status,
+  };
 }
 
 export async function controlEngagementAction(

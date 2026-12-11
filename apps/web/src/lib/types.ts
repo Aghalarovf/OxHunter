@@ -103,6 +103,7 @@ export interface EngagementDetail extends EngagementSummary {
   circuit_breaker_threshold: number;
   allow_local_lab: boolean;
   burp_upstream_url?: string;
+  latest_run_error?: string;
   stage_configs: StageConfigItem[];
 }
 
@@ -209,10 +210,19 @@ export interface ReasoningEvent {
   timestamp: string;
   agent: string;
   stage: StageRole;
-  kind: "thought" | "tool" | "guardrail" | "finding" | "objective";
+  kind: "thought" | "tool" | "guardrail" | "finding" | "objective" | "phase" | "error";
+  event_type?: string;
   tool_name?: string;
+  provider?: string;
+  model?: string;
+  tokens?: number;
+  cost_usd?: number;
+  command?: string;
+  exit_code?: number;
+  reason?: string;
   message: string;
-  status?: "ok" | "blocked" | "warning" | "verified";
+  raw_json?: string;
+  status?: "ok" | "blocked" | "warning" | "verified" | "error";
 }
 
 export interface SurfaceGraphNode {
