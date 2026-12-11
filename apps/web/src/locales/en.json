@@ -245,7 +245,9 @@
     "orchestratorNewThread": "New Chat",
     "orchestratorThreadsEmpty": "No saved conversations yet.",
     "orchestratorThreadDelete": "Delete conversation",
-    "orchestratorThreadMessages": "{{count}} msgs"
+    "orchestratorThreadMessages": "{{count}} msgs",
+    "orchestratorKeyHint": "Enter to send · Shift+Enter or Ctrl+Shift+Enter for new line",
+    "orchestratorStreamingBadge": "STREAMING LIVE"
   },
   "wizard": {
     "pageTitle": "New Engagement Wizard",

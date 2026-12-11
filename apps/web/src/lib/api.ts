@@ -511,6 +511,117 @@ export async function sendOrchestratorChat(payload: {
   );
 }
 
+export async function streamOrchestratorChat(
+  payload: {
+    message: string;
+    thread_id?: string | null;
+    engagement_id?: string | null;
+    stage_role?: StageRole;
+    inject_as_objective?: boolean;
+  },
+  callbacks: {
+    onMeta?: (meta: {
+      thread_id: string;
+      operator_message: OrchestratorChatMessage;
+      directive_applied: boolean;
+      provider?: string | null;
+      model_name?: string | null;
+    }) => void;
+    onDelta?: (text: string) => void;
+    onDone?: (done: {
+      thread_id: string;
+      thread?: OrchestratorThreadDetail | null;
+      reply: OrchestratorChatMessage | null;
+      directive_applied: boolean;
+      llm_status: "ok" | "unconfigured" | "error";
+      llm_error?: string | null;
+    }) => void;
+  }
+): Promise<void> {
+  const { apiUrl } = await loadRuntimeConfig();
+  const token = getStoredToken();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "text/event-stream",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(`${apiUrl}/dashboard/orchestrator/chat/stream`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        message: payload.message,
+        thread_id: payload.thread_id || null,
+        engagement_id: payload.engagement_id || null,
+        stage_role: payload.stage_role || "coordinator",
+        inject_as_objective: payload.inject_as_objective ?? true,
+      }),
+    });
+  } catch {
+    throw new ApiError(apiUrl, 0, true);
+  }
+
+  if (response.status === 401) {
+    redirectToLoginOnUnauthorized();
+    throw new ApiError(await parseErrorDetail(response), 401, false);
+  }
+  if (!response.ok) {
+    throw new ApiError(await parseErrorDetail(response), response.status, false);
+  }
+
+  const reader = response.body?.getReader();
+  if (!reader) {
+    throw new ApiError("Streaming response body unavailable", 0, false);
+  }
+
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const processBlock = (block: string) => {
+    const lines = block.split(/\r?\n/);
+    let eventName = "message";
+    const dataLines: string[] = [];
+    for (const line of lines) {
+      if (line.startsWith("event:")) {
+        eventName = line.slice(6).trim();
+      } else if (line.startsWith("data:")) {
+        dataLines.push(line.slice(5).trim());
+      }
+    }
+    if (dataLines.length === 0) return;
+    try {
+      const parsed = JSON.parse(dataLines.join("\n")) as Record<string, unknown>;
+      if (eventName === "meta") {
+        callbacks.onMeta?.(parsed as Parameters<NonNullable<typeof callbacks.onMeta>>[0]);
+      } else if (eventName === "delta" && typeof parsed.text === "string") {
+        callbacks.onDelta?.(parsed.text);
+      } else if (eventName === "done") {
+        callbacks.onDone?.(parsed as Parameters<NonNullable<typeof callbacks.onDone>>[0]);
+      }
+    } catch {
+      // Ignore malformed partial SSE frame
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split(/\r?\n\r?\n/);
+    buffer = parts.pop() || "";
+    for (const part of parts) {
+      if (part.trim()) processBlock(part);
+    }
+  }
+  if (buffer.trim()) {
+    processBlock(buffer);
+  }
+}
+
 export async function parseProgramIngest(payload: {
   name?: string;
   program_source: string;

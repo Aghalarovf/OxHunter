@@ -5,7 +5,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Callable, Coroutine, Dict, List, Optional, Tuple
 
 import aiohttp
 
@@ -384,6 +384,313 @@ class HybridLLMRouter:
         resp = await self.complete(req)
         parsed = resp.parsed_json if resp.parsed_json is not None else {}
         return parsed, resp
+
+    async def stream(self, req: LLMRequest) -> AsyncIterator[Dict[str, Any]]:
+        """Stream live text deltas across Anthropic, Gemini, OpenAI-compatible, OpenRouter, DeepSeek, and Ollama.
+
+        Yields dicts:
+          - {"type": "delta", "text": "..."}
+          - {"type": "done", "response": LLMResponse}
+        """
+        cfg = self.resolve_stage_config(req.stage_role, req.stage_config)
+        if not cfg.enabled:
+            raise ValueError(f"Stage role '{cfg.stage_role}' is disabled in routing matrix")
+        if req.engagement_budget_usd > 0 and req.spent_usd >= req.engagement_budget_usd:
+            raise BudgetExceededError(
+                f"Engagement budget exceeded (${req.spent_usd:.4f} >= ${req.engagement_budget_usd:.4f})"
+            )
+        if cfg.budget_cap_usd > 0 and req.stage_spent_usd >= cfg.budget_cap_usd:
+            raise BudgetExceededError(
+                f"Stage '{cfg.stage_role}' budget exceeded (${req.stage_spent_usd:.4f} >= ${cfg.budget_cap_usd:.4f})"
+            )
+
+        system_prompt, injected = self.build_system_prompt(
+            req.system_prompt,
+            engagement_objective=req.engagement_objective,
+            stage_objective=cfg.custom_objective,
+        )
+        api_key, base_url = self._resolve_credentials(cfg.provider, req.api_key, req.base_url)
+        started = time.perf_counter()
+
+        chunks: List[str] = []
+        in_tok = 0
+        out_tok = 0
+
+        if self._transport is not None:
+            content, in_tok, out_tok = await self._transport(
+                cfg, system_prompt, req.user_prompt, api_key, base_url
+            )
+            step = max(1, len(content) // 4) if len(content) > 12 else max(1, len(content))
+            for i in range(0, len(content), step):
+                piece = content[i : i + step]
+                chunks.append(piece)
+                yield {"type": "delta", "text": piece}
+        else:
+            meta = SUPPORTED_PROVIDERS[cfg.provider]
+            if cfg.provider != "ollama" and not api_key:
+                raise ProviderNotConfiguredError(
+                    f"{meta['label']} API key is not configured in Vault or .env ({meta['env_var']})"
+                )
+
+            if cfg.provider == "anthropic":
+                async for ev in self._stream_anthropic(base_url, api_key, cfg, system_prompt, req.user_prompt):
+                    if ev["type"] == "delta":
+                        chunks.append(ev["text"])
+                        yield ev
+                    elif ev["type"] == "usage":
+                        in_tok = ev.get("in_tok", in_tok)
+                        out_tok = ev.get("out_tok", out_tok)
+            elif cfg.provider == "gemini":
+                async for ev in self._stream_gemini(base_url, api_key, cfg, system_prompt, req.user_prompt):
+                    if ev["type"] == "delta":
+                        chunks.append(ev["text"])
+                        yield ev
+                    elif ev["type"] == "usage":
+                        in_tok = ev.get("in_tok", in_tok)
+                        out_tok = ev.get("out_tok", out_tok)
+            elif cfg.provider == "ollama":
+                try:
+                    async for ev in self._stream_ollama(base_url, cfg, system_prompt, req.user_prompt):
+                        if ev["type"] == "delta":
+                            chunks.append(ev["text"])
+                            yield ev
+                        elif ev["type"] == "usage":
+                            in_tok = ev.get("in_tok", in_tok)
+                            out_tok = ev.get("out_tok", out_tok)
+                except Exception as exc:
+                    raise ProviderNotConfiguredError(
+                        f"Ollama endpoint '{base_url}' is unreachable or returned an error: {exc}"
+                    ) from exc
+            else:
+                async for ev in self._stream_openai_compat(base_url, api_key, cfg, system_prompt, req.user_prompt):
+                    if ev["type"] == "delta":
+                        chunks.append(ev["text"])
+                        yield ev
+                    elif ev["type"] == "usage":
+                        in_tok = ev.get("in_tok", in_tok)
+                        out_tok = ev.get("out_tok", out_tok)
+
+        full_text = "".join(chunks)
+        if out_tok == 0 and full_text:
+            out_tok = max(1, len(full_text) // 4)
+        if in_tok == 0:
+            in_tok = max(1, (len(system_prompt) + len(req.user_prompt)) // 4)
+        latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        cost = self.estimate_cost_usd(cfg.provider, in_tok, out_tok)
+        yield {
+            "type": "done",
+            "response": LLMResponse(
+                provider=cfg.provider,
+                model_name=cfg.model_name,
+                stage_role=cfg.stage_role,
+                content=full_text,
+                prompt_tokens=in_tok,
+                completion_tokens=out_tok,
+                total_tokens=in_tok + out_tok,
+                cost_usd=cost,
+                latency_ms=latency_ms,
+                injected_objectives=injected,
+                parsed_json=parse_structured_json(full_text),
+            ),
+        }
+
+    async def _stream_anthropic(
+        self,
+        base_url: str,
+        api_key: str,
+        cfg: StageRoutingConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": cfg.model_name,
+            "max_tokens": cfg.max_tokens,
+            "temperature": cfg.temperature,
+            "stream": True,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        timeout = aiohttp.ClientTimeout(total=max(self.timeout_seconds, 120.0))
+        in_tok = 0
+        out_tok = 0
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(base_url, headers=headers, json=payload) as resp:
+                if resp.status >= 400:
+                    err = await resp.text()
+                    raise RuntimeError(f"Anthropic API error {resp.status}: {err[:400]}")
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except Exception:
+                        continue
+                    ev_type = obj.get("type")
+                    if ev_type == "message_start":
+                        usage = (obj.get("message") or {}).get("usage") or {}
+                        in_tok = int(usage.get("input_tokens") or in_tok)
+                    elif ev_type == "content_block_delta":
+                        delta = obj.get("delta") or {}
+                        if delta.get("type") == "text_delta" and delta.get("text"):
+                            yield {"type": "delta", "text": str(delta["text"])}
+                    elif ev_type == "message_delta":
+                        usage = obj.get("usage") or {}
+                        out_tok = int(usage.get("output_tokens") or out_tok)
+        yield {"type": "usage", "in_tok": in_tok, "out_tok": out_tok}
+
+    async def _stream_gemini(
+        self,
+        base_url: str,
+        api_key: str,
+        cfg: StageRoutingConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        url = f"{base_url.rstrip('/')}/{cfg.model_name}:streamGenerateContent?alt=sse&key={api_key}"
+        payload = {
+            "system_instruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": cfg.temperature,
+                "maxOutputTokens": cfg.max_tokens,
+            },
+        }
+        timeout = aiohttp.ClientTimeout(total=max(self.timeout_seconds, 120.0))
+        in_tok = 0
+        out_tok = 0
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status >= 400:
+                    err = await resp.text()
+                    raise RuntimeError(f"Gemini API error {resp.status}: {err[:400]}")
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except Exception:
+                        continue
+                    candidates = obj.get("candidates") or []
+                    if candidates:
+                        parts = (candidates[0].get("content") or {}).get("parts") or []
+                        for p in parts:
+                            if p.get("text"):
+                                yield {"type": "delta", "text": str(p["text"])}
+                    usage = obj.get("usageMetadata") or {}
+                    if usage:
+                        in_tok = int(usage.get("promptTokenCount") or in_tok)
+                        out_tok = int(usage.get("candidatesTokenCount") or out_tok)
+        yield {"type": "usage", "in_tok": in_tok, "out_tok": out_tok}
+
+    async def _stream_openai_compat(
+        self,
+        base_url: str,
+        api_key: str,
+        cfg: StageRoutingConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        if cfg.provider == "openrouter":
+            headers["HTTP-Referer"] = "https://oxhunter.local"
+            headers["X-Title"] = "OxHunter Control Plane"
+        payload = {
+            "model": cfg.model_name,
+            "temperature": cfg.temperature,
+            "max_tokens": cfg.max_tokens,
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        timeout = aiohttp.ClientTimeout(total=max(self.timeout_seconds, 120.0))
+        in_tok = 0
+        out_tok = 0
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(base_url, headers=headers, json=payload) as resp:
+                if resp.status >= 400:
+                    err = await resp.text()
+                    raise RuntimeError(f"{cfg.provider} API error {resp.status}: {err[:400]}")
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        continue
+                    try:
+                        obj = json.loads(data_str)
+                    except Exception:
+                        continue
+                    choices = obj.get("choices") or []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if content:
+                            yield {"type": "delta", "text": str(content)}
+                    usage = obj.get("usage") or {}
+                    if usage:
+                        in_tok = int(usage.get("prompt_tokens") or in_tok)
+                        out_tok = int(usage.get("completion_tokens") or out_tok)
+        yield {"type": "usage", "in_tok": in_tok, "out_tok": out_tok}
+
+    async def _stream_ollama(
+        self,
+        base_url: str,
+        cfg: StageRoutingConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> AsyncIterator[Dict[str, Any]]:
+        url = f"{base_url.rstrip('/')}/api/chat"
+        payload = {
+            "model": cfg.model_name,
+            "stream": True,
+            "options": {"temperature": cfg.temperature},
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        timeout = aiohttp.ClientTimeout(total=max(self.timeout_seconds, 120.0))
+        in_tok = 0
+        out_tok = 0
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(url, json=payload) as resp:
+                if resp.status >= 400:
+                    err = await resp.text()
+                    raise RuntimeError(f"Ollama API error {resp.status}: {err[:400]}")
+                async for raw_line in resp.content:
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    piece = (obj.get("message") or {}).get("content")
+                    if piece:
+                        yield {"type": "delta", "text": str(piece)}
+                    if obj.get("done"):
+                        in_tok = int(obj.get("prompt_eval_count") or in_tok)
+                        out_tok = int(obj.get("eval_count") or out_tok)
+        yield {"type": "usage", "in_tok": in_tok, "out_tok": out_tok}
 
     async def _call_anthropic(
         self,

@@ -256,3 +256,42 @@ def test_orchestrator_multi_thread_persistence_and_switching(
     assert r_del.status_code == 204
     r_list2 = client.get("/api/v1/dashboard/orchestrator/threads", headers=auth_headers)
     assert [t["id"] for t in r_list2.json()["threads"]] == [thread_a_id]
+
+
+def test_orchestrator_chat_live_sse_streaming(
+    client: TestClient, auth_headers: Dict[str, str]
+) -> None:
+    client.post(
+        "/api/v1/vault/secrets",
+        headers=auth_headers,
+        json={
+            "category": "llm_api_key",
+            "provider": "openai",
+            "name": "openai_api_key",
+            "value": "sk-test-stream-key-999999",
+            "metadata": {"selected_model": "gpt-4.1-mini"},
+        },
+    )
+
+    async def _stream_transport(
+        cfg: StageRoutingConfig, system_prompt: str, user_prompt: str, api_key: str, base_url: str
+    ) -> Tuple[str, int, int]:
+        return "Streaming response chunked across live SSE events cleanly.", 90, 24
+
+    llm_router.set_transport(_stream_transport)
+    try:
+        r_sse = client.post(
+            "/api/v1/dashboard/orchestrator/chat/stream",
+            headers=auth_headers,
+            json={"message": "Line 1\nLine 2 status check", "stage_role": "coordinator"},
+        )
+    finally:
+        llm_router.set_transport(None)
+
+    assert r_sse.status_code == 200, r_sse.text
+    assert "text/event-stream" in r_sse.headers.get("content-type", "")
+    body = r_sse.text
+    assert "event: meta" in body
+    assert "event: delta" in body
+    assert "event: done" in body
+    assert "Streaming response chunked across live SSE events cleanly." in body or "Streaming response" in body

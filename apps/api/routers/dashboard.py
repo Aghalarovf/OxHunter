@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 
-from core.db import get_db
+from core.db import db_manager, get_db
 from core.security import get_current_user
 from core.vault import get_vault
 from integrations.live_state import (
@@ -427,3 +428,289 @@ async def chat_with_orchestrator(
         "llm_error": llm_error,
         "source_file": updated_snapshot.get("source_file", "command_center.json"),
     }
+
+
+def _sse_frame(event: str, data: Dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/orchestrator/chat/stream")
+async def stream_chat_with_orchestrator(
+    payload: OrchestratorChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> StreamingResponse:
+    """Live SSE token-by-token streaming for Command Center Orchestrator chat & AI steering."""
+    org_id = current_user.organization_id
+    user_id = current_user.id
+    message_text = payload.message.strip()
+    if not message_text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message cannot be empty")
+
+    target_eng: Optional[Engagement] = None
+    if payload.engagement_id:
+        eng = await db.get(Engagement, payload.engagement_id)
+        if eng is None or eng.organization_id != org_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Engagement not found")
+        target_eng = eng
+
+    directive_applied = False
+    if target_eng is not None and payload.inject_as_objective:
+        await orchestrator.inject_objective(
+            engagement_id=target_eng.id,
+            organization_id=org_id,
+            objective=message_text,
+            stage_role=payload.stage_role or None,
+        )
+        directive_applied = True
+
+    op_log = AuditLog(
+        organization_id=org_id,
+        user_id=user_id,
+        engagement_id=target_eng.id if target_eng else None,
+        action="orchestrator.chat_operator",
+        severity="info",
+        message=message_text,
+        details={
+            "stage_role": payload.stage_role or "coordinator",
+            "directive_applied": directive_applied,
+        },
+    )
+    db.add(op_log)
+    await db.commit()
+    await db.refresh(op_log)
+
+    operator_record = {
+        "id": op_log.id,
+        "role": "operator",
+        "message": message_text,
+        "engagement_id": target_eng.id if target_eng else None,
+        "stage_role": payload.stage_role or "coordinator",
+        "directive_applied": directive_applied,
+        "created_at": op_log.created_at.isoformat() if op_log.created_at else None,
+    }
+
+    prior_thread = get_chat_thread(org_id, payload.thread_id) if payload.thread_id else None
+    recent_history = [
+        {"role": m.get("role"), "message": str(m.get("message") or "")[:400]}
+        for m in ((prior_thread or {}).get("messages") or [])[-8:]
+    ]
+
+    # Persist operator message immediately so thread_id exists even before LLM responds
+    saved_thread = append_chat_messages(
+        organization_id=org_id,
+        thread_id=payload.thread_id,
+        messages=[operator_record],
+        engagement_id=target_eng.id if target_eng else None,
+        stage_role=payload.stage_role or "coordinator",
+    )
+    thread_id = saved_thread["id"]
+    target_eng_id = target_eng.id if target_eng else None
+    target_eng_name = target_eng.name if target_eng else "global"
+
+    snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    compact_context = {
+        "kpis": snapshot.get("kpis"),
+        "severity_breakdown": snapshot.get("severity_breakdown"),
+        "engagements": [
+            {
+                "id": e["id"],
+                "name": e["name"],
+                "status": e["status"],
+                "step": e["current_step"],
+                "target_url": e["target_url"],
+                "coverage": e["coverage"],
+                "verified_findings": e["verified_findings"],
+                "active_waves": e["active_waves"],
+                "blocked_events": e["blocked_events"],
+            }
+            for e in (snapshot.get("engagements") or [])[:8]
+        ],
+        "targeted_engagement": target_eng_name,
+        "directive_injected": directive_applied,
+        "stage_role": payload.stage_role or "coordinator",
+        "recent_thread_history": recent_history,
+    }
+
+    provider, model_name, api_key = await _resolve_chat_provider_and_model(
+        db, org_id, payload.provider, payload.model_name
+    )
+
+    async def _event_generator() -> AsyncIterator[str]:
+        yield _sse_frame(
+            "meta",
+            {
+                "thread_id": thread_id,
+                "operator_message": operator_record,
+                "directive_applied": directive_applied,
+                "provider": provider,
+                "model_name": model_name,
+            },
+        )
+
+        if provider is None:
+            yield _sse_frame(
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "thread": get_chat_thread(org_id, thread_id),
+                    "reply": None,
+                    "directive_applied": directive_applied,
+                    "llm_status": "unconfigured",
+                    "llm_error": (
+                        "No LLM provider key configured in Vault. Configure a provider & model in "
+                        "Settings -> Vault to enable live Orchestrator AI responses."
+                    ),
+                },
+            )
+            return
+
+        system_prompt = (
+            "You are the OxHunter Tactical Orchestrator (VerumX8 Two-Step Bug Bounty Control Plane). "
+            "Respond concisely in clear operational English. Acknowledge any operator directive injected into "
+            "the engagement, summarize the concrete next steps for the assigned stage role, and respect "
+            "Safety Proxy guardrails (strict scope, Identity Firewall, zero brute-force/DoS)."
+        )
+        user_prompt = (
+            f"Live command_center.json context:\n{json.dumps(compact_context, indent=2)}\n\n"
+            f"Operator directive / message:\n{message_text}"
+        )
+        cfg = StageRoutingConfig(
+            stage_role=payload.stage_role or "coordinator",
+            provider=provider,
+            model_name=model_name or SUPPORTED_PROVIDERS[provider]["default_model"],
+            temperature=0.2,
+            max_tokens=1536,
+            budget_cap_usd=5.0,
+        )
+
+        final_resp = None
+        try:
+            async for ev in llm_router.stream(
+                LLMRequest(
+                    stage_role=cfg.stage_role,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    engagement_id=target_eng_id or "",
+                    stage_config=cfg,
+                    api_key=api_key,
+                )
+            ):
+                if ev["type"] == "delta":
+                    yield _sse_frame("delta", {"text": ev["text"]})
+                elif ev["type"] == "done":
+                    final_resp = ev["response"]
+        except ProviderNotConfiguredError as exc:
+            yield _sse_frame(
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "thread": get_chat_thread(org_id, thread_id),
+                    "reply": None,
+                    "directive_applied": directive_applied,
+                    "llm_status": "unconfigured",
+                    "llm_error": str(exc),
+                },
+            )
+            return
+        except Exception as exc:
+            yield _sse_frame(
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "thread": get_chat_thread(org_id, thread_id),
+                    "reply": None,
+                    "directive_applied": directive_applied,
+                    "llm_status": "error",
+                    "llm_error": str(exc),
+                },
+            )
+            return
+
+        if final_resp is None:
+            yield _sse_frame(
+                "done",
+                {
+                    "thread_id": thread_id,
+                    "thread": get_chat_thread(org_id, thread_id),
+                    "reply": None,
+                    "directive_applied": directive_applied,
+                    "llm_status": "error",
+                    "llm_error": "Empty stream response from LLM provider.",
+                },
+            )
+            return
+
+        async with db_manager.session() as write_db:
+            if target_eng_id:
+                eng_row = await write_db.get(Engagement, target_eng_id)
+                if eng_row is not None:
+                    eng_row.spent_usd = round(float(eng_row.spent_usd or 0.0) + final_resp.cost_usd, 6)
+                    eng_row.total_tokens = int(eng_row.total_tokens or 0) + final_resp.total_tokens
+            reply_log = AuditLog(
+                organization_id=org_id,
+                user_id=user_id,
+                engagement_id=target_eng_id,
+                action="orchestrator.chat_reply",
+                severity="info",
+                message=final_resp.content,
+                details={
+                    "stage_role": cfg.stage_role,
+                    "provider": final_resp.provider,
+                    "model_name": final_resp.model_name,
+                    "tokens": final_resp.total_tokens,
+                    "cost_usd": final_resp.cost_usd,
+                    "directive_applied": directive_applied,
+                },
+            )
+            write_db.add(reply_log)
+            await write_db.commit()
+            await write_db.refresh(reply_log)
+
+            reply_record = {
+                "id": reply_log.id,
+                "role": "orchestrator",
+                "message": final_resp.content,
+                "engagement_id": target_eng_id,
+                "stage_role": cfg.stage_role,
+                "provider": final_resp.provider,
+                "model_name": final_resp.model_name,
+                "tokens": final_resp.total_tokens,
+                "cost_usd": final_resp.cost_usd,
+                "directive_applied": directive_applied,
+                "created_at": reply_log.created_at.isoformat() if reply_log.created_at else None,
+            }
+            updated_thread = append_chat_messages(
+                organization_id=org_id,
+                thread_id=thread_id,
+                messages=[reply_record],
+                engagement_id=target_eng_id,
+                stage_role=cfg.stage_role,
+            )
+            await sync_command_center_json(write_db, org_id, include_proxy_rps=False)
+            if target_eng_id:
+                eng_row = await write_db.get(Engagement, target_eng_id)
+                if eng_row is not None:
+                    await sync_attack_surface_graph_json(write_db, eng_row)
+
+        yield _sse_frame(
+            "done",
+            {
+                "thread_id": thread_id,
+                "thread": updated_thread,
+                "reply": reply_record,
+                "directive_applied": directive_applied,
+                "llm_status": "ok",
+                "llm_error": None,
+            },
+        )
+
+    return StreamingResponse(
+        _event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

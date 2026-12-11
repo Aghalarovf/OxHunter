@@ -42,7 +42,7 @@ import {
   deleteOrchestratorThread,
   fetchDashboardSummary,
   fetchOrchestratorThread,
-  sendOrchestratorChat,
+  streamOrchestratorChat,
 } from "@/lib/api";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
 import type { DashboardSummary, OrchestratorChatMessage, SeverityLevel, StageRole } from "@/lib/types";
@@ -99,12 +99,45 @@ export default function CommandCenterPage() {
   const [chatNotice, setChatNotice] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatHeight, setChatHeight] = useState<number>(240);
+  const [streamingDraft, setStreamingDraft] = useState<{
+    text: string;
+    provider?: string | null;
+    model_name?: string | null;
+    stage_role: StageRole;
+  } | null>(null);
   const draggingRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const activeThreadIdRef = useRef<string | null>(null);
+  const sendingChatRef = useRef<boolean>(false);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const stickToBottomRef = useRef<boolean>(true);
 
   useEffect(() => {
     activeThreadIdRef.current = activeThreadId;
   }, [activeThreadId]);
+
+  useEffect(() => {
+    sendingChatRef.current = sendingChat;
+  }, [sendingChat]);
+
+  const scrollChatToBottom = useCallback((force = false) => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    if (force || stickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, []);
+
+  useEffect(() => {
+    scrollChatToBottom(false);
+  }, [threadMessages, streamingDraft, scrollChatToBottom]);
+
+  const handleChatScroll = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    stickToBottomRef.current = distanceFromBottom < 80;
+  };
 
   const selectThread = useCallback(async (threadId: string) => {
     setLoadingThread(true);
@@ -240,7 +273,7 @@ export default function CommandCenterPage() {
           } else {
             setThreadMessages(summary.orchestrator_messages);
           }
-        } else if (summary.active_thread_id === currentId) {
+        } else if (summary.active_thread_id === currentId && !sendingChatRef.current) {
           setThreadMessages(summary.orchestrator_messages);
         }
       } catch (err) {
@@ -270,49 +303,123 @@ export default function CommandCenterPage() {
     return () => clearInterval(interval);
   }, [loadSummary]);
 
-  const handleSendOrchestrator = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitOrchestratorMessage = async () => {
     const text = chatInput.trim();
     if (!text || sendingChat) return;
     setSendingChat(true);
     setChatError(null);
     setChatNotice(null);
+    stickToBottomRef.current = true;
+
+    const optimisticOpId = `op-local-${Date.now()}`;
+    const optimisticOp: OrchestratorChatMessage = {
+      id: optimisticOpId,
+      role: "operator",
+      message: text,
+      engagement_id: chatTargetId || null,
+      stage_role: chatStage,
+      directive_applied: Boolean(chatTargetId && injectDirective),
+      created_at: new Date().toISOString(),
+    };
+    setThreadMessages((prev) => [...prev, optimisticOp]);
+    setChatInput("");
+    if (chatTextareaRef.current) {
+      chatTextareaRef.current.style.height = "auto";
+    }
+    setStreamingDraft({ text: "", stage_role: chatStage });
+    requestAnimationFrame(() => scrollChatToBottom(true));
+
     try {
-      const res = await sendOrchestratorChat({
-        message: text,
-        thread_id: activeThreadId,
-        engagement_id: chatTargetId || null,
-        stage_role: chatStage,
-        inject_as_objective: Boolean(chatTargetId && injectDirective),
-      });
-      setActiveThreadId(res.thread_id);
-      try {
-        window.localStorage.setItem("oxhunter_active_chat_thread_id", res.thread_id);
-      } catch {
-        // Ignore storage write errors
-      }
-      if (res.thread?.messages) {
-        setThreadMessages(res.thread.messages);
-      } else {
-        const appended: OrchestratorChatMessage[] = [res.operator_message];
-        if (res.reply) appended.push(res.reply);
-        setThreadMessages((prev) => [...prev, ...appended].slice(-200));
-      }
-      setChatInput("");
-      if (res.llm_status !== "ok" && res.llm_error) {
-        setChatNotice(
-          t("dashboard.orchestratorLlmNotice", {
-            status: res.llm_status,
-            detail: res.llm_error,
-          })
-        );
-      }
-      void loadSummary(true);
+      await streamOrchestratorChat(
+        {
+          message: text,
+          thread_id: activeThreadId,
+          engagement_id: chatTargetId || null,
+          stage_role: chatStage,
+          inject_as_objective: Boolean(chatTargetId && injectDirective),
+        },
+        {
+          onMeta: (meta) => {
+            setActiveThreadId(meta.thread_id);
+            try {
+              window.localStorage.setItem("oxhunter_active_chat_thread_id", meta.thread_id);
+            } catch {
+              // Ignore storage write errors
+            }
+            setThreadMessages((prev) =>
+              prev.map((m) => (m.id === optimisticOpId ? meta.operator_message : m))
+            );
+            setStreamingDraft({
+              text: "",
+              provider: meta.provider,
+              model_name: meta.model_name,
+              stage_role: chatStage,
+            });
+          },
+          onDelta: (deltaText) => {
+            setStreamingDraft((prev) =>
+              prev
+                ? { ...prev, text: prev.text + deltaText }
+                : { text: deltaText, stage_role: chatStage }
+            );
+          },
+          onDone: (done) => {
+            setStreamingDraft(null);
+            setActiveThreadId(done.thread_id);
+            if (done.thread?.messages) {
+              setThreadMessages(done.thread.messages);
+            } else if (done.reply) {
+              setThreadMessages((prev) => [...prev, done.reply as OrchestratorChatMessage]);
+            }
+            if (done.llm_status !== "ok" && done.llm_error) {
+              setChatNotice(
+                t("dashboard.orchestratorLlmNotice", {
+                  status: done.llm_status,
+                  detail: done.llm_error,
+                })
+              );
+            }
+            void loadSummary(true);
+          },
+        }
+      );
     } catch (err) {
+      setStreamingDraft(null);
       const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
       setChatError(t("common.requestFailed", { detail }));
     } finally {
+      setStreamingDraft(null);
       setSendingChat(false);
+    }
+  };
+
+  const handleSendOrchestrator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitOrchestratorMessage();
+  };
+
+  const handleChatTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter") {
+      // Shift+Enter, Ctrl+Shift+Enter, or Ctrl+Enter inserts a newline
+      if (e.shiftKey || e.ctrlKey || e.metaKey) {
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const el = e.currentTarget;
+          const start = el.selectionStart ?? chatInput.length;
+          const end = el.selectionEnd ?? chatInput.length;
+          const next = `${chatInput.slice(0, start)}\n${chatInput.slice(end)}`;
+          setChatInput(next);
+          requestAnimationFrame(() => {
+            el.selectionStart = el.selectionEnd = start + 1;
+            el.style.height = "auto";
+            el.style.height = `${Math.min(160, el.scrollHeight)}px`;
+          });
+        }
+        return;
+      }
+      // Plain Enter submits
+      e.preventDefault();
+      void submitOrchestratorMessage();
     }
   };
 
@@ -529,6 +636,8 @@ export default function CommandCenterPage() {
 
             {/* Active Conversation Stream */}
             <div
+              ref={chatScrollRef}
+              onScroll={handleChatScroll}
               style={{ height: `${chatHeight}px` }}
               className="flex-1 p-4 space-y-2.5 overflow-y-auto bg-[#080B12] font-mono text-xs"
             >
@@ -536,65 +645,95 @@ export default function CommandCenterPage() {
                 <div className="h-full flex items-center justify-center text-slate-400">
                   {t("app.loading")}
                 </div>
-              ) : threadMessages.length === 0 ? (
+              ) : threadMessages.length === 0 && !streamingDraft ? (
                 <div className="h-full flex items-center justify-center text-center text-slate-500">
                   {t("dashboard.orchestratorEmpty")}
                 </div>
               ) : (
-                threadMessages.map((msg) => {
-                  const isOp = msg.role === "operator";
-                  return (
-                    <div
-                      key={msg.id}
-                      className={cn(
-                        "p-3 rounded-lg border space-y-1.5",
-                        isOp
-                          ? "bg-tactical-cyan/8 border-tactical-cyan/35 ml-6"
-                          : "bg-obsidian-card border-obsidian-border mr-6"
-                      )}
-                    >
+                <>
+                  {threadMessages.map((msg) => {
+                    const isOp = msg.role === "operator";
+                    return (
+                      <div
+                        key={msg.id}
+                        className={cn(
+                          "p-3 rounded-lg border space-y-1.5",
+                          isOp
+                            ? "bg-tactical-cyan/8 border-tactical-cyan/35 ml-6"
+                            : "bg-obsidian-card border-obsidian-border mr-6"
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                          <div className="flex items-center gap-2">
+                            {isOp ? (
+                              <UserIcon className="h-3.5 w-3.5 text-tactical-cyan" />
+                            ) : (
+                              <Bot className="h-3.5 w-3.5 text-tactical-emerald" />
+                            )}
+                            <span
+                              className={
+                                isOp
+                                  ? "text-tactical-cyan font-semibold"
+                                  : "text-tactical-emerald font-semibold"
+                              }
+                            >
+                              {isOp
+                                ? t("dashboard.orchestratorOperatorLabel")
+                                : t("dashboard.orchestratorAgentLabel")}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-slate-400">
+                              {tDynamic(`roles.${msg.stage_role}`)}
+                            </span>
+                            {msg.provider && msg.model_name && (
+                              <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
+                                {msg.provider}/{msg.model_name}
+                              </span>
+                            )}
+                            {msg.directive_applied && (
+                              <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald">
+                                {t("dashboard.orchestratorDirectiveApplied")}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-slate-500">
+                            {msg.created_at ? msg.created_at.slice(11, 19) : ""}
+                          </span>
+                        </div>
+                        <div className="text-slate-200 whitespace-pre-wrap leading-relaxed break-words">
+                          {msg.message}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {streamingDraft && (
+                    <div className="p-3 rounded-lg border bg-obsidian-card border-tactical-emerald/45 mr-6 space-y-1.5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                         <div className="flex items-center gap-2">
-                          {isOp ? (
-                            <UserIcon className="h-3.5 w-3.5 text-tactical-cyan" />
-                          ) : (
-                            <Bot className="h-3.5 w-3.5 text-tactical-emerald" />
-                          )}
-                          <span
-                            className={
-                              isOp
-                                ? "text-tactical-cyan font-semibold"
-                                : "text-tactical-emerald font-semibold"
-                            }
-                          >
-                            {isOp
-                              ? t("dashboard.orchestratorOperatorLabel")
-                              : t("dashboard.orchestratorAgentLabel")}
+                          <Bot className="h-3.5 w-3.5 text-tactical-emerald animate-pulse" />
+                          <span className="text-tactical-emerald font-semibold">
+                            {t("dashboard.orchestratorAgentLabel")}
                           </span>
                           <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-slate-400">
-                            {tDynamic(`roles.${msg.stage_role}`)}
+                            {tDynamic(`roles.${streamingDraft.stage_role}`)}
                           </span>
-                          {msg.provider && msg.model_name && (
+                          {streamingDraft.provider && streamingDraft.model_name && (
                             <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
-                              {msg.provider}/{msg.model_name}
+                              {streamingDraft.provider}/{streamingDraft.model_name}
                             </span>
                           )}
-                          {msg.directive_applied && (
-                            <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald">
-                              {t("dashboard.orchestratorDirectiveApplied")}
-                            </span>
-                          )}
+                          <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald animate-pulse">
+                            {t("dashboard.orchestratorStreamingBadge")}
+                          </span>
                         </div>
-                        <span className="text-slate-500">
-                          {msg.created_at ? msg.created_at.slice(11, 19) : ""}
-                        </span>
                       </div>
-                      <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">
-                        {msg.message}
+                      <div className="text-slate-200 whitespace-pre-wrap leading-relaxed break-words">
+                        {streamingDraft.text}
+                        <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-tactical-cyan animate-pulse" />
                       </div>
                     </div>
-                  );
-                })
+                  )}
+                </>
               )}
             </div>
           </div>
@@ -632,18 +771,30 @@ export default function CommandCenterPage() {
               ))}
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-2">
-              <input
-                value={chatInput}
-                onChange={(e) => setChatInput(e.target.value)}
-                placeholder={t("dashboard.orchestratorPlaceholder")}
-                disabled={sendingChat}
-                className="flex-1 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
-              />
+            <div className="flex flex-col sm:flex-row items-end gap-2">
+              <div className="flex-1 w-full space-y-1">
+                <textarea
+                  ref={chatTextareaRef}
+                  rows={2}
+                  value={chatInput}
+                  onChange={(e) => {
+                    setChatInput(e.target.value);
+                    e.currentTarget.style.height = "auto";
+                    e.currentTarget.style.height = `${Math.min(160, e.currentTarget.scrollHeight)}px`;
+                  }}
+                  onKeyDown={handleChatTextareaKeyDown}
+                  placeholder={t("dashboard.orchestratorPlaceholder")}
+                  disabled={sendingChat}
+                  className="w-full px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none resize-none leading-relaxed"
+                />
+                <div className="text-[10px] font-mono text-slate-500">
+                  {t("dashboard.orchestratorKeyHint")}
+                </div>
+              </div>
               <button
                 type="submit"
                 disabled={sendingChat || !chatInput.trim()}
-                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-tactical-cyan hover:bg-cyan-400 text-obsidian-root font-semibold text-xs disabled:opacity-45 shrink-0"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-tactical-cyan hover:bg-cyan-400 text-obsidian-root font-semibold text-xs disabled:opacity-45 shrink-0 mb-5 sm:mb-4"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>
