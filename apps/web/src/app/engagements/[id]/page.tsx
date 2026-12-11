@@ -658,7 +658,7 @@ export default function LiveMissionControlPage({
             ))}
           </div>
 
-          {activeTab === "graph" && <AttackSurfaceGraph graph={graph} />}
+          {activeTab === "graph" && <AttackSurfaceGraph graph={graph} onRefresh={loadMission} />}
           {activeTab === "matrix" && <CoverageAuthMatrix rows={matrix} />}
           {activeTab === "traffic" && <TrafficOxBurpFeed traffic={traffic} jsFiles={jsFiles} />}
           {activeTab === "sessions" && (

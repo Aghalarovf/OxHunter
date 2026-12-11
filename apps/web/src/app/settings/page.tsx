@@ -21,6 +21,7 @@ import {
   deleteVaultSecret,
   fetchBridgeStatus,
   fetchVaultEntries,
+  saveVaultProviderModel,
   saveVaultSecret,
 } from "@/lib/api";
 import type { BridgeServiceStatus, LlmProvider, VaultEntry } from "@/lib/types";
@@ -34,6 +35,8 @@ export default function SettingsPage() {
   const [apiError, setApiError] = useState<string | null>(null);
   const [vault, setVault] = useState<VaultEntry[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [customModels, setCustomModels] = useState<Record<string, string>>({});
+  const [customMode, setCustomMode] = useState<Record<string, boolean>>({});
   const [bridges, setBridges] = useState<BridgeServiceStatus[]>([]);
   const [checkingBridge, setCheckingBridge] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -79,24 +82,51 @@ export default function SettingsPage() {
     const val = (drafts[provider] || "").trim();
     if (!val) return;
     setActionError(null);
+    const entry = vault.find((v) => v.provider === provider);
     try {
-      const saved = await saveVaultSecret(provider, val);
+      const saved = await saveVaultSecret(provider, val, entry?.selected_model);
       setVault((prev) =>
-        prev.map((entry) =>
-          entry.provider === provider
+        prev.map((item) =>
+          item.provider === provider
             ? {
-                ...entry,
-                secret_id: saved.secretId ?? entry.secret_id,
+                ...item,
+                secret_id: saved.secretId ?? item.secret_id,
                 configured: true,
-                fingerprint: entry.is_url
+                fingerprint: item.is_url
                   ? val
                   : `${val.slice(0, 6)}••••••${val.slice(-4)}`,
               }
-            : entry
+            : item
         )
       );
       setDrafts((prev) => ({ ...prev, [provider]: "" }));
       showToast(t("settings.vaultSavedToast", { provider: label }));
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setActionError(t("common.requestFailed", { detail }));
+    }
+  };
+
+  const handleSaveModel = async (provider: LlmProvider, label: string, modelName: string) => {
+    const trimmed = modelName.trim();
+    if (!trimmed) return;
+    setActionError(null);
+    try {
+      await saveVaultProviderModel(provider, trimmed);
+      setVault((prev) =>
+        prev.map((item) =>
+          item.provider === provider
+            ? {
+                ...item,
+                selected_model: trimmed,
+                models: item.models.includes(trimmed) ? item.models : [...item.models, trimmed],
+              }
+            : item
+        )
+      );
+      setCustomMode((prev) => ({ ...prev, [provider]: false }));
+      setCustomModels((prev) => ({ ...prev, [provider]: "" }));
+      showToast(t("settings.vaultModelSavedToast", { provider: label, model: trimmed }));
     } catch (err) {
       const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
       setActionError(t("common.requestFailed", { detail }));
@@ -245,6 +275,7 @@ export default function SettingsPage() {
                 <thead>
                   <tr className="border-b border-obsidian-border bg-obsidian-root/70 text-[11px] font-mono uppercase text-slate-500">
                     <th className="py-3 px-4">{t("settings.vaultColProvider")}</th>
+                    <th className="py-3 px-4">{t("settings.vaultColModel")}</th>
                     <th className="py-3 px-4">{t("settings.vaultColStatus")}</th>
                     <th className="py-3 px-4">{t("settings.vaultColHint")}</th>
                     <th className="py-3 px-4">{t("settings.vaultColInput")}</th>
@@ -253,7 +284,69 @@ export default function SettingsPage() {
                 <tbody className="divide-y divide-obsidian-border text-sm">
                   {vault.map((entry) => (
                     <tr key={entry.provider} className="hover:bg-obsidian-elevated/40">
-                      <td className="py-3.5 px-4 font-medium text-white">{entry.label}</td>
+                      <td className="py-3.5 px-4 font-medium text-white whitespace-nowrap">
+                        {entry.label}
+                      </td>
+                      <td className="py-3.5 px-4">
+                        <div className="space-y-1.5 min-w-[200px]">
+                          <select
+                            aria-label={t("settings.vaultColModel")}
+                            value={customMode[entry.provider] ? "__custom__" : entry.selected_model}
+                            onChange={(e) => {
+                              const next = e.target.value;
+                              if (next === "__custom__") {
+                                setCustomMode((prev) => ({ ...prev, [entry.provider]: true }));
+                                setCustomModels((prev) => ({
+                                  ...prev,
+                                  [entry.provider]: entry.selected_model,
+                                }));
+                              } else {
+                                setCustomMode((prev) => ({ ...prev, [entry.provider]: false }));
+                                void handleSaveModel(entry.provider, entry.label, next);
+                              }
+                            }}
+                            className="w-full px-2.5 py-1.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+                          >
+                            {entry.models.map((m) => (
+                              <option key={m} value={m}>
+                                {m}
+                              </option>
+                            ))}
+                            <option value="__custom__">
+                              {t("settings.vaultModelCustomOption")}
+                            </option>
+                          </select>
+                          {customMode[entry.provider] && (
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={customModels[entry.provider] || ""}
+                                onChange={(e) =>
+                                  setCustomModels((prev) => ({
+                                    ...prev,
+                                    [entry.provider]: e.target.value,
+                                  }))
+                                }
+                                placeholder={t("settings.vaultModelCustomPlaceholder")}
+                                className="flex-1 px-2.5 py-1 rounded-md bg-obsidian-root border border-obsidian-border font-mono text-[11px] text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
+                              />
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSaveModel(
+                                    entry.provider,
+                                    entry.label,
+                                    customModels[entry.provider] || ""
+                                  )
+                                }
+                                className="px-2 py-1 rounded-md bg-tactical-indigo/25 hover:bg-tactical-indigo/40 border border-tactical-indigo/50 text-[11px] font-mono text-indigo-200 whitespace-nowrap"
+                              >
+                                {t("settings.vaultSaveModel")}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </td>
                       <td className="py-3.5 px-4">
                         <span
                           className={cn(

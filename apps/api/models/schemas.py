@@ -287,6 +287,19 @@ class VaultSecretOut(BaseModel):
     updated_at: datetime
 
 
+class VaultProviderModelUpdate(BaseModel):
+    model: str = Field(..., min_length=1, max_length=200)
+
+
+class OrchestratorChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=4000)
+    engagement_id: Optional[str] = None
+    stage_role: str = "coordinator"
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
+    inject_as_objective: bool = True
+
+
 # ---------- Settings ----------
 
 

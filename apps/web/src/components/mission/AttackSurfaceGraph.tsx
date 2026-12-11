@@ -14,7 +14,7 @@ import {
   type NodeProps,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
-import { Crosshair, Globe, Route, ShieldAlert, Zap } from "lucide-react";
+import { Crosshair, FileJson2, Globe, RefreshCw, Route, ShieldAlert, Zap } from "lucide-react";
 import { useI18n } from "@/lib/i18n";
 import type { SurfaceGraphData, SurfaceGraphNode } from "@/lib/types";
 
@@ -75,7 +75,13 @@ function TacticalNode({ data, selected }: NodeProps<Node<TacticalNodeData>>) {
 
 const nodeTypes = { tactical: TacticalNode };
 
-export function AttackSurfaceGraph({ graph }: { graph: SurfaceGraphData }) {
+export function AttackSurfaceGraph({
+  graph,
+  onRefresh,
+}: {
+  graph: SurfaceGraphData;
+  onRefresh?: () => void;
+}) {
   const { t } = useI18n();
   const [selectedNode, setSelectedNode] = useState<SurfaceGraphNode | null>(
     graph.nodes[graph.nodes.length - 1] ?? null
@@ -124,27 +130,50 @@ export function AttackSurfaceGraph({ graph }: { graph: SurfaceGraphData }) {
   return (
     <div className="grid xl:grid-cols-12 gap-4">
       <div className="xl:col-span-9 rounded-xl tactical-card overflow-hidden">
-        <div className="px-4 py-2.5 border-b border-obsidian-border flex flex-wrap items-center gap-4 text-[11px] font-mono">
-          <span className="flex items-center gap-1.5 text-tactical-cyan">
-            <span className="h-2 w-2 rounded-full bg-tactical-cyan" />
-            {t("mission.graphLegendTarget")}
-          </span>
-          <span className="flex items-center gap-1.5 text-indigo-300">
-            <span className="h-2 w-2 rounded-full bg-tactical-indigo" />
-            {t("mission.graphLegendSubdomain")}
-          </span>
-          <span className="flex items-center gap-1.5 text-sky-300">
-            <span className="h-2 w-2 rounded-full bg-sky-400" />
-            {t("mission.graphLegendRoute")}
-          </span>
-          <span className="flex items-center gap-1.5 text-tactical-amber">
-            <span className="h-2 w-2 rounded-full bg-tactical-amber" />
-            {t("mission.graphLegendJoint")}
-          </span>
-          <span className="flex items-center gap-1.5 text-tactical-crimson">
-            <span className="h-2 w-2 rounded-full bg-tactical-crimson" />
-            {t("mission.graphLegendFinding")}
-          </span>
+        <div className="px-4 py-2.5 border-b border-obsidian-border flex flex-wrap items-center justify-between gap-3 text-[11px] font-mono">
+          <div className="flex flex-wrap items-center gap-4">
+            <span className="flex items-center gap-1.5 text-tactical-cyan">
+              <span className="h-2 w-2 rounded-full bg-tactical-cyan" />
+              {t("mission.graphLegendTarget")}
+            </span>
+            <span className="flex items-center gap-1.5 text-indigo-300">
+              <span className="h-2 w-2 rounded-full bg-tactical-indigo" />
+              {t("mission.graphLegendSubdomain")}
+            </span>
+            <span className="flex items-center gap-1.5 text-sky-300">
+              <span className="h-2 w-2 rounded-full bg-sky-400" />
+              {t("mission.graphLegendRoute")}
+            </span>
+            <span className="flex items-center gap-1.5 text-tactical-amber">
+              <span className="h-2 w-2 rounded-full bg-tactical-amber" />
+              {t("mission.graphLegendJoint")}
+            </span>
+            <span className="flex items-center gap-1.5 text-tactical-crimson">
+              <span className="h-2 w-2 rounded-full bg-tactical-crimson" />
+              {t("mission.graphLegendFinding")}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-[10px] text-tactical-cyan">
+              <FileJson2 className="h-3 w-3" />
+              <span>
+                {t("mission.graphJsonBadge", {
+                  file: graph.source_file || "attack_surface_graph.json",
+                })}
+              </span>
+            </span>
+            {onRefresh && (
+              <button
+                type="button"
+                onClick={onRefresh}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-obsidian-elevated hover:bg-obsidian-border border border-obsidian-border text-[10px] text-slate-200 transition-colors"
+              >
+                <RefreshCw className="h-3 w-3 text-tactical-cyan" />
+                <span>{t("mission.graphRefreshButton")}</span>
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="h-[440px] w-full bg-obsidian-root">

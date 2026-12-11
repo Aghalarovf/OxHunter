@@ -8,6 +8,11 @@ from sqlalchemy import select
 
 from core.db import get_db
 from core.security import get_current_user, slugify
+from integrations.live_state import (
+    read_attack_surface_graph_json,
+    sync_attack_surface_graph_json,
+    sync_command_center_json,
+)
 from integrations.oxburp_bridge import oxburp_bridge
 from integrations.safety_proxy import safety_proxy_client
 from integrations.session_bridge import session_bridge
@@ -551,76 +556,25 @@ async def get_matrix(
 @router.get("/{engagement_id}/graph")
 async def get_attack_surface_graph(
     engagement_id: str,
+    refresh: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: Any = Depends(get_db),
 ) -> Dict[str, Any]:
-    """Build @xyflow/react compatible Attack Surface Graph (Target -> Subdomain -> API Route -> Verified Finding)."""
+    """Read @xyflow/react Attack Surface Graph directly from attack_surface_graph.json (syncing if missing or refresh=true)."""
     eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
-    findings = (
-        await db.execute(select(Finding).where(Finding.engagement_id == eng.id))
-    ).scalars().all()
-    cov = (
-        verumx_syncer.parse_coverage_file(Path(eng.workspace_path))
-        if eng.workspace_path and Path(eng.workspace_path).exists()
-        else {"rows": []}
-    )
-
-    nodes: List[Dict[str, Any]] = [
-        {
-            "id": "target-root",
-            "type": "target",
-            "position": {"x": 40, "y": 160},
-            "data": {"label": eng.name, "subtitle": eng.target_url, "kind": "target"},
+    if refresh:
+        await sync_attack_surface_graph_json(db, eng)
+    graph_data = read_attack_surface_graph_json(eng)
+    if graph_data is None:
+        await sync_attack_surface_graph_json(db, eng)
+        graph_data = read_attack_surface_graph_json(eng) or {
+            "schema_version": 1,
+            "source_file": "attack_surface_graph.json",
+            "engagement_id": eng.id,
+            "nodes": [],
+            "edges": [],
         }
-    ]
-    edges: List[Dict[str, Any]] = []
-
-    domains = eng.in_scope or [eng.target_url or eng.slug]
-    for idx, dom in enumerate(domains[:6]):
-        dom_id = f"domain-{idx}"
-        nodes.append(
-            {
-                "id": dom_id,
-                "type": "domain",
-                "position": {"x": 280, "y": 40 + idx * 100},
-                "data": {"label": dom, "kind": "subdomain"},
-            }
-        )
-        edges.append({"id": f"e-root-{dom_id}", "source": "target-root", "target": dom_id})
-
-    for idx, row in enumerate(cov["rows"][:10]):
-        ep_id = f"route-{idx}"
-        parent_dom = "domain-0" if domains else "target-root"
-        nodes.append(
-            {
-                "id": ep_id,
-                "type": "route",
-                "position": {"x": 540, "y": 20 + idx * 75},
-                "data": {"label": row["node"], "status": row["status"], "kind": "route"},
-            }
-        )
-        edges.append({"id": f"e-{parent_dom}-{ep_id}", "source": parent_dom, "target": ep_id})
-
-    for idx, f in enumerate(findings[:8]):
-        f_id = f"finding-{f.id}"
-        parent = "route-0" if cov["rows"] else ("domain-0" if domains else "target-root")
-        nodes.append(
-            {
-                "id": f_id,
-                "type": "finding",
-                "position": {"x": 820, "y": 40 + idx * 95},
-                "data": {
-                    "label": f.title,
-                    "severity": f.severity,
-                    "status": f.status,
-                    "cvss": f.cvss_score,
-                    "kind": "finding",
-                },
-            }
-        )
-        edges.append({"id": f"e-{parent}-{f_id}", "source": parent, "target": f_id, "animated": True})
-
-    return {"engagement_id": eng.id, "nodes": nodes, "edges": edges}
+    return graph_data
 
 
 @router.get("/{engagement_id}/traffic")
@@ -675,13 +629,16 @@ async def ingest_oxburp(
     db: Any = Depends(get_db),
 ) -> Dict[str, Any]:
     eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
-    return await oxburp_bridge.ingest_to_engagement(
+    res = await oxburp_bridge.ingest_to_engagement(
         db=db,
         engagement=eng,
         entries=payload.entries,
         jsonl_text=payload.jsonl_text,
         js_files=payload.js_files,
     )
+    await sync_attack_surface_graph_json(db, eng)
+    await sync_command_center_json(db, current_user.organization_id, include_proxy_rps=False)
+    return res
 
 
 @router.get("/{engagement_id}/sessions", response_model=List[SessionStateOut])
@@ -732,6 +689,8 @@ async def create_finding(
     db.add(finding)
     await db.commit()
     await db.refresh(finding)
+    await sync_attack_surface_graph_json(db, eng)
+    await sync_command_center_json(db, current_user.organization_id, include_proxy_rps=False)
     return FindingOut.model_validate(finding)
 
 

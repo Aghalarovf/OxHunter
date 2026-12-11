@@ -5,10 +5,16 @@ import Link from "next/link";
 import {
   Activity,
   ArrowUpRight,
+  Bot,
   Cpu,
+  FileJson2,
   Plus,
+  RefreshCw,
+  Send,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
+  User as UserIcon,
   Zap,
 } from "lucide-react";
 import {
@@ -26,9 +32,10 @@ import {
 import { AppShell } from "@/components/AppShell";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { useI18n } from "@/lib/i18n";
-import { ApiError, fetchDashboardSummary } from "@/lib/api";
-import type { DashboardSummary, SeverityLevel } from "@/lib/types";
-import { formatCompactNumber, formatCurrency } from "@/lib/utils";
+import { ApiError, fetchDashboardSummary, sendOrchestratorChat } from "@/lib/api";
+import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
+import type { DashboardSummary, OrchestratorChatMessage, SeverityLevel, StageRole } from "@/lib/types";
+import { cn, formatCompactNumber, formatCurrency } from "@/lib/utils";
 
 const SEVERITY_COLORS: Record<SeverityLevel, string> = {
   CRITICAL: "#F43F5E",
@@ -39,6 +46,7 @@ const SEVERITY_COLORS: Record<SeverityLevel, string> = {
 };
 
 const EMPTY_DASHBOARD: DashboardSummary = {
+  source_file: "command_center.json",
   active_hunts: 0,
   running_waves: 0,
   verified_findings: 0,
@@ -56,39 +64,97 @@ const EMPTY_DASHBOARD: DashboardSummary = {
   telemetry_series: [],
   engagements: [],
   recent_guardrail_events: [],
+  orchestrator_messages: [],
 };
 
 export default function CommandCenterPage() {
   const { t, tDynamic } = useI18n();
   const [data, setData] = useState<DashboardSummary>(EMPTY_DASHBOARD);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
   const [apiError, setApiError] = useState<string | null>(null);
 
-  const loadSummary = useCallback(async () => {
-    setLoading(true);
-    setApiError(null);
-    try {
-      const summary = await fetchDashboardSummary();
-      setData(summary);
-    } catch (err) {
-      if (err instanceof ApiError) {
-        setApiError(
-          err.unreachable
-            ? t("common.apiUnreachable", { url: err.detail })
-            : err.detail
-        );
-      } else {
-        setApiError(t("auth.errorApiUnreachable"));
+  // Orchestrator Command & AI Steering state
+  const [chatTargetId, setChatTargetId] = useState<string>("");
+  const [chatStage, setChatStage] = useState<StageRole>("coordinator");
+  const [injectDirective, setInjectDirective] = useState(true);
+  const [chatInput, setChatInput] = useState("");
+  const [sendingChat, setSendingChat] = useState(false);
+  const [chatNotice, setChatNotice] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+
+  const loadSummary = useCallback(
+    async (silent = false) => {
+      if (!silent) setLoading(true);
+      else setSyncing(true);
+      setApiError(null);
+      try {
+        const summary = await fetchDashboardSummary(true);
+        setData(summary);
+      } catch (err) {
+        if (err instanceof ApiError) {
+          setApiError(
+            err.unreachable
+              ? t("common.apiUnreachable", { url: err.detail })
+              : err.detail
+          );
+        } else {
+          setApiError(t("auth.errorApiUnreachable"));
+        }
+        if (!silent) setData(EMPTY_DASHBOARD);
+      } finally {
+        setLoading(false);
+        setSyncing(false);
       }
-      setData(EMPTY_DASHBOARD);
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
+    },
+    [t]
+  );
 
   useEffect(() => {
-    void loadSummary();
+    void loadSummary(false);
+    const interval = setInterval(() => {
+      void loadSummary(true);
+    }, 5000);
+    return () => clearInterval(interval);
   }, [loadSummary]);
+
+  const handleSendOrchestrator = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text || sendingChat) return;
+    setSendingChat(true);
+    setChatError(null);
+    setChatNotice(null);
+    try {
+      const res = await sendOrchestratorChat({
+        message: text,
+        engagement_id: chatTargetId || null,
+        stage_role: chatStage,
+        inject_as_objective: Boolean(chatTargetId && injectDirective),
+      });
+      const appended: OrchestratorChatMessage[] = [res.operator_message];
+      if (res.reply) appended.push(res.reply);
+      setData((prev) => ({
+        ...prev,
+        orchestrator_messages: [...prev.orchestrator_messages, ...appended].slice(-50),
+      }));
+      setChatInput("");
+      if (res.llm_status !== "ok" && res.llm_error) {
+        setChatNotice(
+          t("dashboard.orchestratorLlmNotice", {
+            status: res.llm_status,
+            detail: res.llm_error,
+          })
+        );
+      }
+      void loadSummary(true);
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setChatError(t("common.requestFailed", { detail }));
+    } finally {
+      setSendingChat(false);
+    }
+  };
 
   const severityChartData = data.severity_breakdown.map((bucket) => ({
     ...bucket,
@@ -107,19 +173,46 @@ export default function CommandCenterPage() {
         {/* Header */}
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
           <div>
-            <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
-              {t("dashboard.pageTitle")}
-            </h1>
+            <div className="flex flex-wrap items-center gap-2.5">
+              <h1 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-white">
+                {t("dashboard.pageTitle")}
+              </h1>
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-md bg-obsidian-card border border-tactical-cyan/35 font-mono text-[11px] text-tactical-cyan">
+                <FileJson2 className="h-3.5 w-3.5" />
+                <span>
+                  {t("dashboard.liveJsonBadge", {
+                    file: data.source_file || "command_center.json",
+                  })}
+                </span>
+              </span>
+              {data.generated_at && (
+                <span className="font-mono text-[11px] text-slate-500">
+                  {t("dashboard.liveJsonUpdated", {
+                    time: data.generated_at.slice(11, 19),
+                  })}
+                </span>
+              )}
+            </div>
             <p className="mt-1 text-sm text-slate-400">{t("dashboard.pageSubtitle")}</p>
           </div>
 
-          <Link
-            href="/engagements/new"
-            className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-tactical-cyan hover:bg-cyan-400 text-obsidian-root font-semibold text-sm shadow-cyanGlow transition-colors shrink-0"
-          >
-            <Plus className="h-4 w-4" />
-            <span>{t("dashboard.quickLaunch")}</span>
-          </Link>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void loadSummary(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-obsidian-card hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-slate-200 transition-colors"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5 text-tactical-cyan", syncing && "animate-spin")} />
+              <span>{t("dashboard.refreshLiveJson")}</span>
+            </button>
+            <Link
+              href="/engagements/new"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-tactical-cyan hover:bg-cyan-400 text-obsidian-root font-semibold text-sm shadow-cyanGlow transition-colors shrink-0"
+            >
+              <Plus className="h-4 w-4" />
+              <span>{t("dashboard.quickLaunch")}</span>
+            </Link>
+          </div>
         </div>
 
         {/* KPI Strip */}
@@ -311,6 +404,172 @@ export default function CommandCenterPage() {
             )}
           </div>
         </div>
+
+        {/* Orchestrator Command & AI Steering Console */}
+        <section className="rounded-xl tactical-card overflow-hidden border-tactical-cyan/25">
+          <div className="px-5 py-4 border-b border-obsidian-border flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <Bot className="h-5 w-5 text-tactical-cyan shrink-0" />
+              <div>
+                <h2 className="font-display text-base font-semibold text-white">
+                  {t("dashboard.orchestratorTitle")}
+                </h2>
+                <p className="text-xs text-slate-400">{t("dashboard.orchestratorSubtitle")}</p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label={t("dashboard.orchestratorTargetLabel")}
+                value={chatTargetId}
+                onChange={(e) => setChatTargetId(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+              >
+                <option value="">{t("dashboard.orchestratorTargetGlobal")}</option>
+                {data.engagements.map((eng) => (
+                  <option key={eng.id} value={eng.id}>
+                    {eng.name} ({eng.state})
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label={t("dashboard.orchestratorStageLabel")}
+                value={chatStage}
+                onChange={(e) => setChatStage(e.target.value as StageRole)}
+                className="px-2.5 py-1.5 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+              >
+                {STAGE_ROLES_ORDER.map((role) => (
+                  <option key={role} value={role}>
+                    {tDynamic(`roles.${role}`)}
+                  </option>
+                ))}
+              </select>
+
+              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-obsidian-root border border-obsidian-border text-xs font-mono text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={injectDirective}
+                  disabled={!chatTargetId}
+                  onChange={(e) => setInjectDirective(e.target.checked)}
+                  className="accent-cyan-400"
+                />
+                <span>{t("dashboard.orchestratorInjectToggle")}</span>
+              </label>
+            </div>
+          </div>
+
+          <div className="p-4 space-y-2.5 max-h-[280px] min-h-[150px] overflow-y-auto bg-[#080B12] font-mono text-xs">
+            {data.orchestrator_messages.length === 0 ? (
+              <div className="h-[120px] flex items-center justify-center text-center text-slate-500">
+                {t("dashboard.orchestratorEmpty")}
+              </div>
+            ) : (
+              data.orchestrator_messages.map((msg) => {
+                const isOp = msg.role === "operator";
+                return (
+                  <div
+                    key={msg.id}
+                    className={cn(
+                      "p-3 rounded-lg border space-y-1.5",
+                      isOp
+                        ? "bg-tactical-cyan/8 border-tactical-cyan/35 ml-6"
+                        : "bg-obsidian-card border-obsidian-border mr-6"
+                    )}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                      <div className="flex items-center gap-2">
+                        {isOp ? (
+                          <UserIcon className="h-3.5 w-3.5 text-tactical-cyan" />
+                        ) : (
+                          <Bot className="h-3.5 w-3.5 text-tactical-emerald" />
+                        )}
+                        <span className={isOp ? "text-tactical-cyan font-semibold" : "text-tactical-emerald font-semibold"}>
+                          {isOp
+                            ? t("dashboard.orchestratorOperatorLabel")
+                            : t("dashboard.orchestratorAgentLabel")}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-slate-400">
+                          {tDynamic(`roles.${msg.stage_role}`)}
+                        </span>
+                        {msg.provider && msg.model_name && (
+                          <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
+                            {msg.provider}/{msg.model_name}
+                          </span>
+                        )}
+                        {msg.directive_applied && (
+                          <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald">
+                            {t("dashboard.orchestratorDirectiveApplied")}
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-slate-500">
+                        {msg.created_at ? msg.created_at.slice(11, 19) : ""}
+                      </span>
+                    </div>
+                    <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">
+                      {msg.message}
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {chatNotice && (
+            <div className="px-4 py-2 bg-tactical-amber/12 border-t border-tactical-amber/35 text-xs font-mono text-tactical-amber">
+              {chatNotice}
+            </div>
+          )}
+          {chatError && (
+            <div className="px-4 py-2 bg-tactical-crimson/12 border-t border-tactical-crimson/35 text-xs font-mono text-tactical-crimson">
+              {chatError}
+            </div>
+          )}
+
+          <form
+            onSubmit={handleSendOrchestrator}
+            className="p-3.5 border-t border-obsidian-border bg-obsidian-card space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                t("dashboard.orchestratorQuickStatus"),
+                t("dashboard.orchestratorQuickIdor"),
+                t("dashboard.orchestratorQuickAuth"),
+              ].map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => setChatInput(prompt)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-[11px] font-mono text-slate-300 transition-colors"
+                >
+                  <Sparkles className="h-3 w-3 text-tactical-cyan" />
+                  <span>{prompt}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-col sm:flex-row gap-2">
+              <input
+                value={chatInput}
+                onChange={(e) => setChatInput(e.target.value)}
+                placeholder={t("dashboard.orchestratorPlaceholder")}
+                disabled={sendingChat}
+                className="flex-1 px-3 py-2 rounded-lg bg-obsidian-root border border-obsidian-border font-mono text-xs text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={sendingChat || !chatInput.trim()}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-lg bg-tactical-cyan hover:bg-cyan-400 text-obsidian-root font-semibold text-xs disabled:opacity-45 shrink-0"
+              >
+                <Send className="h-3.5 w-3.5" />
+                <span>
+                  {sendingChat ? t("dashboard.orchestratorSending") : t("dashboard.orchestratorSend")}
+                </span>
+              </button>
+            </div>
+          </form>
+        </section>
 
         {/* Active Engagements Table + Guardrail Interventions */}
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">

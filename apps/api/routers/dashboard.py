@@ -1,225 +1,323 @@
 from __future__ import annotations
 
-import asyncio
-from collections import defaultdict
-from datetime import datetime, timezone
-from typing import Any, Dict, List
+import json
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 
 from core.db import get_db
 from core.security import get_current_user
-from integrations.safety_proxy import safety_proxy_client
-from models.entities import AuditLog, Engagement, Finding, TrafficEvent, User, WaveJob
+from core.vault import get_vault
+from integrations.live_state import (
+    read_command_center_json,
+    sync_attack_surface_graph_json,
+    sync_command_center_json,
+)
+from llm.router import (
+    SUPPORTED_PROVIDERS,
+    LLMRequest,
+    ProviderNotConfiguredError,
+    StageRoutingConfig,
+    llm_router,
+)
+from models.entities import AuditLog, Engagement, User, VaultSecret
+from models.schemas import OrchestratorChatRequest
+from orchestrator.state_machine import orchestrator
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
-
-ACTIVE_STATUSES = {
-    "SCOPE_COMPILE",
-    "STEP1_RECON",
-    "STEP1_AUTH_MAP",
-    "STEP1_WAVE_HUNT",
-    "STEP2_REPLAY_VERIFY",
-    "STEP2_CRITIC_GATE",
-    "REPORTING",
-}
-
-
-def _bucket_5min(dt: datetime) -> datetime:
-    utc = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-    utc = utc.astimezone(timezone.utc)
-    minute = (utc.minute // 5) * 5
-    return utc.replace(minute=minute, second=0, microsecond=0)
-
-
-def _build_real_telemetry_series(
-    traffic_events: List[TrafficEvent], audit_logs: List[AuditLog]
-) -> List[Dict[str, Any]]:
-    """Build time-bucketed telemetry strictly from real TrafficEvent + AuditLog records."""
-    if not traffic_events and not audit_logs:
-        return []
-
-    buckets: Dict[datetime, Dict[str, Any]] = defaultdict(
-        lambda: {"requests": 0, "blocked": 0, "audit_events": 0}
-    )
-    for ev in traffic_events:
-        if ev.created_at:
-            b = _bucket_5min(ev.created_at)
-            buckets[b]["requests"] += 1
-            if ev.blocked:
-                buckets[b]["blocked"] += 1
-
-    for log in audit_logs:
-        if log.created_at:
-            b = _bucket_5min(log.created_at)
-            buckets[b]["audit_events"] += 1
-
-    series: List[Dict[str, Any]] = []
-    for ts in sorted(buckets.keys())[-24:]:
-        row = buckets[ts]
-        # Average RPS over the 300-second bucket
-        rps = round(row["requests"] / 300.0, 3) if row["requests"] > 0 else 0.0
-        series.append(
-            {
-                "timestamp": ts.isoformat(),
-                "label": ts.strftime("%H:%M"),
-                "requests": row["requests"],
-                "rps": rps,
-                "blocked": row["blocked"],
-                "audit_events": row["audit_events"],
-            }
-        )
-    return series
 
 
 @router.get("/summary")
 async def dashboard_summary(
+    refresh: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """Return Command Center telemetry rendered directly from live command_center.json."""
+    org_id = current_user.organization_id
+    if refresh:
+        await sync_command_center_json(db, org_id, include_proxy_rps=True)
+    snapshot = read_command_center_json(org_id)
+    if snapshot is None:
+        snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=True)
+    return snapshot
+
+
+@router.get("/command-center.json")
+async def get_command_center_json_file(
+    refresh: bool = Query(default=False),
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """Serve the live command_center.json document directly."""
+    org_id = current_user.organization_id
+    if refresh:
+        await sync_command_center_json(db, org_id, include_proxy_rps=True)
+    snapshot = read_command_center_json(org_id)
+    if snapshot is None:
+        snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=True)
+    return snapshot
+
+
+@router.get("/orchestrator/chat")
+async def list_orchestrator_chat(
+    engagement_id: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Any = Depends(get_db),
 ) -> Dict[str, Any]:
     org_id = current_user.organization_id
-    engagements = list(
-        (await db.execute(select(Engagement).where(Engagement.organization_id == org_id)))
-        .scalars()
-        .all()
-    )
-    findings = list(
-        (await db.execute(select(Finding).where(Finding.organization_id == org_id)))
-        .scalars()
-        .all()
-    )
-    traffic_events = list(
+    snapshot = read_command_center_json(org_id)
+    if snapshot is None:
+        snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    messages: List[Dict[str, Any]] = list(snapshot.get("orchestrator_messages") or [])
+    if engagement_id:
+        messages = [m for m in messages if m.get("engagement_id") in (engagement_id, None)]
+    return {
+        "source_file": snapshot.get("source_file", "command_center.json"),
+        "generated_at": snapshot.get("generated_at"),
+        "messages": messages,
+    }
+
+
+async def _resolve_chat_provider_and_model(
+    db: Any,
+    org_id: str,
+    requested_provider: Optional[str],
+    requested_model: Optional[str],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Resolve (provider, model_name, decrypted_api_key) from Vault preferences & keys."""
+    vault = get_vault()
+    rows = list(
         (
             await db.execute(
-                select(TrafficEvent)
-                .where(TrafficEvent.organization_id == org_id)
-                .order_by(TrafficEvent.created_at.desc())
-                .limit(1000)
-            )
-        )
-        .scalars()
-        .all()
-    )
-    running_wave_rows = list(
-        (
-            await db.execute(
-                select(WaveJob).where(
-                    WaveJob.organization_id == org_id,
-                    WaveJob.status == "RUNNING",
+                select(VaultSecret).where(
+                    VaultSecret.organization_id == org_id,
+                    VaultSecret.category.in_(["llm_api_key", "llm_provider_pref"]),
                 )
             )
         )
         .scalars()
         .all()
     )
-    audit_logs = list(
-        (
-            await db.execute(
-                select(AuditLog)
-                .where(AuditLog.organization_id == org_id)
-                .order_by(AuditLog.created_at.desc())
-                .limit(200)
-            )
+    keys_by_provider: Dict[str, VaultSecret] = {}
+    prefs_by_provider: Dict[str, str] = {}
+    for row in rows:
+        meta_model = (row.metadata_json or {}).get("selected_model")
+        if row.category == "llm_api_key":
+            keys_by_provider[row.provider] = row
+            if isinstance(meta_model, str) and meta_model.strip():
+                prefs_by_provider[row.provider] = meta_model.strip()
+        elif row.category == "llm_provider_pref":
+            if row.provider not in prefs_by_provider and isinstance(meta_model, str) and meta_model.strip():
+                prefs_by_provider[row.provider] = meta_model.strip()
+
+    chosen_provider: Optional[str] = None
+    if requested_provider and requested_provider in SUPPORTED_PROVIDERS:
+        chosen_provider = requested_provider
+    elif keys_by_provider:
+        for candidate in ("anthropic", "openai", "gemini", "openrouter", "deepseek", "ollama"):
+            if candidate in keys_by_provider:
+                chosen_provider = candidate
+                break
+        if chosen_provider is None:
+            chosen_provider = next(iter(keys_by_provider.keys()))
+
+    if chosen_provider is None:
+        return None, None, None
+
+    model_name = (
+        (requested_model or "").strip()
+        or prefs_by_provider.get(chosen_provider)
+        or SUPPORTED_PROVIDERS[chosen_provider]["default_model"]
+    )
+    api_key: Optional[str] = None
+    secret_row = keys_by_provider.get(chosen_provider)
+    if secret_row is not None:
+        try:
+            api_key = vault.decrypt(secret_row.ciphertext, aad=org_id)
+        except Exception:
+            api_key = None
+    return chosen_provider, model_name, api_key
+
+
+@router.post("/orchestrator/chat")
+async def chat_with_orchestrator(
+    payload: OrchestratorChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """Two-way interactive Command Center Orchestrator chat & live AI directive steering."""
+    org_id = current_user.organization_id
+    message_text = payload.message.strip()
+    if not message_text:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Message cannot be empty")
+
+    target_eng: Optional[Engagement] = None
+    if payload.engagement_id:
+        eng = await db.get(Engagement, payload.engagement_id)
+        if eng is None or eng.organization_id != org_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Engagement not found")
+        target_eng = eng
+
+    # 1. Inject directive into live orchestrator if an engagement is targeted
+    directive_applied = False
+    injection_result: Optional[Dict[str, Any]] = None
+    if target_eng is not None and payload.inject_as_objective:
+        injection_result = await orchestrator.inject_objective(
+            engagement_id=target_eng.id,
+            organization_id=org_id,
+            objective=message_text,
+            stage_role=payload.stage_role or None,
         )
-        .scalars()
-        .all()
+        directive_applied = True
+
+    # 2. Record operator message in AuditLog (mirrored into command_center.json)
+    op_log = AuditLog(
+        organization_id=org_id,
+        user_id=current_user.id,
+        engagement_id=target_eng.id if target_eng else None,
+        action="orchestrator.chat_operator",
+        severity="info",
+        message=message_text,
+        details={
+            "stage_role": payload.stage_role or "coordinator",
+            "directive_applied": directive_applied,
+        },
+    )
+    db.add(op_log)
+    await db.commit()
+    await db.refresh(op_log)
+
+    # 3. Build concise live command_center.json context for the Orchestrator LLM
+    snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    compact_context = {
+        "kpis": snapshot.get("kpis"),
+        "severity_breakdown": snapshot.get("severity_breakdown"),
+        "engagements": [
+            {
+                "id": e["id"],
+                "name": e["name"],
+                "status": e["status"],
+                "step": e["current_step"],
+                "target_url": e["target_url"],
+                "coverage": e["coverage"],
+                "verified_findings": e["verified_findings"],
+                "active_waves": e["active_waves"],
+                "blocked_events": e["blocked_events"],
+            }
+            for e in (snapshot.get("engagements") or [])[:8]
+        ],
+        "targeted_engagement": target_eng.name if target_eng else "global",
+        "directive_injected": directive_applied,
+        "stage_role": payload.stage_role or "coordinator",
+    }
+
+    provider, model_name, api_key = await _resolve_chat_provider_and_model(
+        db, org_id, payload.provider, payload.model_name
     )
 
-    verified_findings = [f for f in findings if f.status == "verified"]
-    severity_breakdown = {"critical": 0, "high": 0, "medium": 0, "low": 0, "info": 0}
-    for f in verified_findings:
-        sev = (f.severity or "medium").lower()
-        severity_breakdown[sev] = severity_breakdown.get(sev, 0) + 1
+    reply_record: Optional[Dict[str, Any]] = None
+    llm_status = "ok"
+    llm_error: Optional[str] = None
 
-    blocked_by_eng: Dict[str, int] = defaultdict(int)
-    total_blocked = 0
-    for ev in traffic_events:
-        if ev.blocked:
-            total_blocked += 1
-            blocked_by_eng[ev.engagement_id] += 1
-
-    waves_by_eng: Dict[str, int] = defaultdict(int)
-    for w in running_wave_rows:
-        waves_by_eng[w.engagement_id] += 1
-
-    # Query live RPS from Safety Proxy only when reachable; fall back cleanly to 0.0
-    proxy_rps_by_eng: Dict[str, float] = {}
-    if engagements:
-        proxy_health = await safety_proxy_client.health()
-        if proxy_health.get("reachable"):
-            stats_results = await asyncio.gather(
-                *(safety_proxy_client.stats(e.id) for e in engagements),
-                return_exceptions=True,
-            )
-            for eng, st in zip(engagements, stats_results):
-                if isinstance(st, dict) and st.get("ok") and isinstance(st.get("data"), dict):
-                    proxy_rps_by_eng[eng.id] = float(st["data"].get("current_rps") or 0.0)
-
-    active_hunts = sum(1 for e in engagements if e.status in ACTIVE_STATUSES)
-    total_spend = round(sum(float(e.spent_usd or 0.0) for e in engagements), 4)
-    total_tokens = sum(int(e.total_tokens or 0) for e in engagements)
-
-    active_engagements: List[Dict[str, Any]] = []
-    for e in engagements:
-        eng_verified_list = [f for f in verified_findings if f.engagement_id == e.id]
-        critical_count = sum(1 for f in eng_verified_list if (f.severity or "").lower() == "critical")
-        high_count = sum(1 for f in eng_verified_list if (f.severity or "").lower() == "high")
-        medium_count = sum(1 for f in eng_verified_list if (f.severity or "").lower() == "medium")
-        low_count = sum(1 for f in eng_verified_list if (f.severity or "").lower() == "low")
-        active_engagements.append(
-            {
-                "id": e.id,
-                "name": e.name,
-                "slug": e.slug,
-                "platform": e.platform,
-                "target_url": e.target_url,
-                "status": e.status,
-                "current_step": e.current_step,
-                "burp_mode": e.burp_mode,
-                "rps_limit": e.rps_limit,
-                "live_rps": proxy_rps_by_eng.get(e.id, 0.0),
-                "spent_usd": round(float(e.spent_usd or 0.0), 4),
-                "token_budget_usd": e.token_budget_usd,
-                "verified_findings": len(eng_verified_list),
-                "critical_count": critical_count,
-                "high_count": high_count,
-                "medium_count": medium_count,
-                "low_count": low_count,
-                "blocked_events": blocked_by_eng.get(e.id, 0),
-                "active_waves": waves_by_eng.get(e.id, 0),
-                "coverage": {
-                    "mapped": e.coverage_mapped,
-                    "deep": e.coverage_deep,
-                    "unknown": e.coverage_unknown,
-                },
-                "updated_at": e.updated_at.isoformat() if e.updated_at else None,
-            }
+    if provider is None:
+        llm_status = "unconfigured"
+        llm_error = (
+            "No LLM provider key configured in Vault. Configure a provider & model in Settings -> Vault "
+            "to enable live Orchestrator AI responses."
         )
+    else:
+        system_prompt = (
+            "You are the OxHunter Tactical Orchestrator (VerumX8 Two-Step Bug Bounty Control Plane). "
+            "Respond concisely in clear operational English. Acknowledge any operator directive injected into "
+            "the engagement, summarize the concrete next steps for the assigned stage role, and respect "
+            "Safety Proxy guardrails (strict scope, Identity Firewall, zero brute-force/DoS)."
+        )
+        user_prompt = (
+            f"Live command_center.json context:\n{json.dumps(compact_context, indent=2)}\n\n"
+            f"Operator directive / message:\n{message_text}"
+        )
+        cfg = StageRoutingConfig(
+            stage_role=payload.stage_role or "coordinator",
+            provider=provider,
+            model_name=model_name or SUPPORTED_PROVIDERS[provider]["default_model"],
+            temperature=0.2,
+            max_tokens=1024,
+            budget_cap_usd=5.0,
+        )
+        try:
+            resp = await llm_router.complete(
+                LLMRequest(
+                    stage_role=cfg.stage_role,
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    engagement_id=target_eng.id if target_eng else "",
+                    stage_config=cfg,
+                    api_key=api_key,
+                )
+            )
+            if target_eng is not None:
+                target_eng.spent_usd = round(float(target_eng.spent_usd or 0.0) + resp.cost_usd, 6)
+                target_eng.total_tokens = int(target_eng.total_tokens or 0) + resp.total_tokens
+            reply_log = AuditLog(
+                organization_id=org_id,
+                user_id=current_user.id,
+                engagement_id=target_eng.id if target_eng else None,
+                action="orchestrator.chat_reply",
+                severity="info",
+                message=resp.content,
+                details={
+                    "stage_role": cfg.stage_role,
+                    "provider": resp.provider,
+                    "model_name": resp.model_name,
+                    "tokens": resp.total_tokens,
+                    "cost_usd": resp.cost_usd,
+                    "directive_applied": directive_applied,
+                },
+            )
+            db.add(reply_log)
+            await db.commit()
+            await db.refresh(reply_log)
+            reply_record = {
+                "id": reply_log.id,
+                "role": "orchestrator",
+                "message": resp.content,
+                "engagement_id": target_eng.id if target_eng else None,
+                "stage_role": cfg.stage_role,
+                "provider": resp.provider,
+                "model_name": resp.model_name,
+                "tokens": resp.total_tokens,
+                "cost_usd": resp.cost_usd,
+                "directive_applied": directive_applied,
+                "created_at": reply_log.created_at.isoformat() if reply_log.created_at else None,
+            }
+        except ProviderNotConfiguredError as exc:
+            llm_status = "unconfigured"
+            llm_error = str(exc)
+        except Exception as exc:
+            llm_status = "error"
+            llm_error = str(exc)
+
+    # 4. Sync command_center.json & graph JSON after chat/directive
+    updated_snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    if target_eng is not None:
+        await sync_attack_surface_graph_json(db, target_eng)
 
     return {
-        "kpis": {
-            "active_hunts": active_hunts,
-            "running_waves": len(running_wave_rows),
-            "total_engagements": len(engagements),
-            "verified_findings": len(verified_findings),
-            "hypotheses_count": len(findings) - len(verified_findings),
-            "blocked_guardrail_events": total_blocked,
-            "total_token_spend_usd": total_spend,
-            "total_tokens": total_tokens,
+        "operator_message": {
+            "id": op_log.id,
+            "role": "operator",
+            "message": message_text,
+            "engagement_id": target_eng.id if target_eng else None,
+            "stage_role": payload.stage_role or "coordinator",
+            "directive_applied": directive_applied,
+            "created_at": op_log.created_at.isoformat() if op_log.created_at else None,
         },
-        "severity_breakdown": severity_breakdown,
-        "telemetry_series": _build_real_telemetry_series(traffic_events, audit_logs),
-        "engagements": active_engagements,
-        "recent_audit": [
-            {
-                "id": a.id,
-                "action": a.action,
-                "severity": a.severity,
-                "message": a.message,
-                "engagement_id": a.engagement_id,
-                "created_at": a.created_at.isoformat() if a.created_at else None,
-            }
-            for a in audit_logs[:15]
-        ],
+        "reply": reply_record,
+        "directive_applied": directive_applied,
+        "injection": injection_result,
+        "llm_status": llm_status,
+        "llm_error": llm_error,
+        "source_file": updated_snapshot.get("source_file", "command_center.json"),
     }

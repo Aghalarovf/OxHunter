@@ -14,6 +14,8 @@ import type {
   IngestParseResult,
   LlmProvider,
   MatrixCellStatus,
+  OrchestratorChatMessage,
+  OrchestratorChatResponse,
   OrchestratorState,
   OxBurpJsEntry,
   ReasoningEvent,
@@ -314,8 +316,10 @@ export async function registerOperator(payload: {
   return { ...res, user: mergedUser };
 }
 
-export async function fetchDashboardSummary(): Promise<DashboardSummary> {
-  const raw = await apiFetch<Record<string, unknown>>("/dashboard/summary");
+export async function fetchDashboardSummary(refresh = true): Promise<DashboardSummary> {
+  const raw = await apiFetch<Record<string, unknown>>(
+    `/dashboard/summary?refresh=${refresh ? "true" : "false"}`
+  );
   const kpis = (raw.kpis as Record<string, number> | undefined) || {};
   const sevMap = (raw.severity_breakdown as Record<string, number> | undefined) || {};
   const rawEngs = (raw.engagements as Array<Record<string, unknown>> | undefined) || [];
@@ -323,6 +327,8 @@ export async function fetchDashboardSummary(): Promise<DashboardSummary> {
   const rawGuardrails =
     (raw.recent_guardrail_events as Array<Record<string, unknown>> | undefined) || [];
   const rawAudit = (raw.recent_audit as Array<Record<string, unknown>> | undefined) || [];
+  const rawOrchMsgs =
+    (raw.orchestrator_messages as Array<Record<string, unknown>> | undefined) || [];
 
   const engagements: EngagementSummary[] = rawEngs.map((e) => {
     const cov = (e.coverage as { mapped?: number; deep?: number; unknown?: number }) || {};
@@ -396,7 +402,23 @@ export async function fetchDashboardSummary(): Promise<DashboardSummary> {
             actor: "control-plane",
           }));
 
+  const orchestrator_messages: OrchestratorChatMessage[] = rawOrchMsgs.map((m, idx) => ({
+    id: String(m.id || `orch-${idx}`),
+    role: m.role === "orchestrator" ? "orchestrator" : "operator",
+    message: String(m.message || ""),
+    engagement_id: m.engagement_id ? String(m.engagement_id) : null,
+    stage_role: (m.stage_role as StageRole) || "coordinator",
+    provider: m.provider ? String(m.provider) : null,
+    model_name: m.model_name ? String(m.model_name) : null,
+    tokens: Number(m.tokens || 0),
+    cost_usd: Number(m.cost_usd || 0),
+    directive_applied: Boolean(m.directive_applied),
+    created_at: m.created_at ? String(m.created_at) : null,
+  }));
+
   return {
+    source_file: raw.source_file ? String(raw.source_file) : "command_center.json",
+    generated_at: raw.generated_at ? String(raw.generated_at) : undefined,
     active_hunts: Number(kpis.active_hunts ?? 0),
     running_waves: Number(kpis.running_waves ?? 0),
     verified_findings: Number(kpis.verified_findings ?? 0),
@@ -414,7 +436,29 @@ export async function fetchDashboardSummary(): Promise<DashboardSummary> {
     telemetry_series,
     engagements,
     recent_guardrail_events,
+    orchestrator_messages,
   };
+}
+
+export async function sendOrchestratorChat(payload: {
+  message: string;
+  engagement_id?: string | null;
+  stage_role?: StageRole;
+  inject_as_objective?: boolean;
+}): Promise<OrchestratorChatResponse> {
+  return apiFetch<OrchestratorChatResponse>(
+    "/dashboard/orchestrator/chat",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        message: payload.message,
+        engagement_id: payload.engagement_id || null,
+        stage_role: payload.stage_role || "coordinator",
+        inject_as_objective: payload.inject_as_objective ?? true,
+      }),
+    },
+    45000
+  );
 }
 
 export async function parseProgramIngest(payload: {
@@ -676,6 +720,8 @@ export async function fetchEngagementBundle(id: string): Promise<EngagementMissi
   const graphNodesRaw = (rawGraph?.nodes as Array<Record<string, unknown>> | undefined) || [];
   const graphEdgesRaw = (rawGraph?.edges as Array<Record<string, unknown>> | undefined) || [];
   const graph: SurfaceGraphData = {
+    source_file: rawGraph?.source_file ? String(rawGraph.source_file) : "attack_surface_graph.json",
+    updated_at: rawGraph?.updated_at ? String(rawGraph.updated_at) : undefined,
     nodes: graphNodesRaw.map((n, idx) => {
       const d = (n.data as Record<string, unknown> | undefined) || {};
       const rawType = String(d.kind || n.type || "route");
@@ -938,12 +984,18 @@ export async function fetchVaultEntries(): Promise<VaultEntry[]> {
   return (providersRes.providers || []).map((p) => {
     const providerKey = String(p.id) as LlmProvider;
     const secret = secretByProvider.get(providerKey);
+    const defaultModel = String(p.default_model || "");
+    const selectedModel = String(p.selected_model || defaultModel);
+    const models = Array.isArray(p.models) ? p.models.map(String) : defaultModel ? [defaultModel] : [];
     return {
       secret_id: secret ? String(secret.id) : undefined,
       provider: providerKey,
       label: String(p.label || providerKey),
       configured: Boolean(p.configured),
       fingerprint: String(p.masked_preview || ""),
+      selected_model: selectedModel,
+      default_model: defaultModel,
+      models,
       updated_at: secret?.updated_at ? String(secret.updated_at) : undefined,
       is_url: providerKey === "ollama",
     };
@@ -952,7 +1004,8 @@ export async function fetchVaultEntries(): Promise<VaultEntry[]> {
 
 export async function saveVaultSecret(
   provider: LlmProvider,
-  secretValue: string
+  secretValue: string,
+  selectedModel?: string
 ): Promise<{ secretId?: string }> {
   const res = await apiFetch<{ id?: string }>("/vault/secrets", {
     method: "POST",
@@ -961,9 +1014,23 @@ export async function saveVaultSecret(
       provider,
       name: `${provider}_api_key`,
       value: secretValue,
+      metadata: selectedModel ? { selected_model: selectedModel } : {},
     }),
   });
   return { secretId: res?.id };
+}
+
+export async function saveVaultProviderModel(
+  provider: LlmProvider,
+  model: string
+): Promise<{ provider: string; selected_model: string }> {
+  return apiFetch<{ provider: string; selected_model: string }>(
+    `/vault/providers/${encodeURIComponent(provider)}/model`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ model }),
+    }
+  );
 }
 
 export async function deleteVaultSecret(secretId: string): Promise<void> {

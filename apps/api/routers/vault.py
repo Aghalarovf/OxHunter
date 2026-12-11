@@ -10,7 +10,7 @@ from core.security import get_current_user
 from core.vault import get_vault
 from llm.router import SUPPORTED_PROVIDERS
 from models.entities import AuditLog, User, VaultSecret
-from models.schemas import VaultSecretCreate, VaultSecretOut
+from models.schemas import VaultProviderModelUpdate, VaultSecretCreate, VaultSecretOut
 
 router = APIRouter(prefix="/api/v1/vault", tags=["vault"])
 
@@ -50,10 +50,12 @@ async def upsert_secret(
     ).scalar_one_or_none()
 
     if existing is not None:
+        merged_meta = dict(existing.metadata_json or {})
+        merged_meta.update(payload.metadata or {})
         existing.provider = payload.provider
         existing.ciphertext = ciphertext
         existing.masked_preview = preview
-        existing.metadata_json = payload.metadata
+        existing.metadata_json = merged_meta
         secret_obj = existing
     else:
         secret_obj = VaultSecret(
@@ -63,9 +65,24 @@ async def upsert_secret(
             name=payload.name,
             ciphertext=ciphertext,
             masked_preview=preview,
-            metadata_json=payload.metadata,
+            metadata_json=dict(payload.metadata or {}),
         )
         db.add(secret_obj)
+
+    # Keep provider preference row in sync if a selected_model was supplied
+    selected_model = (payload.metadata or {}).get("selected_model")
+    if isinstance(selected_model, str) and selected_model.strip() and payload.category == "llm_api_key":
+        pref = (
+            await db.execute(
+                select(VaultSecret).where(
+                    VaultSecret.organization_id == org_id,
+                    VaultSecret.category == "llm_provider_pref",
+                    VaultSecret.provider == payload.provider,
+                )
+            )
+        ).scalar_one_or_none()
+        if pref is not None:
+            pref.metadata_json = {"selected_model": selected_model.strip()}
 
     db.add(
         AuditLog(
@@ -94,6 +111,73 @@ async def delete_secret(
     await db.commit()
 
 
+@router.put("/providers/{provider}/model")
+async def update_provider_model(
+    provider: str,
+    payload: VaultProviderModelUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    if provider not in SUPPORTED_PROVIDERS:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Unsupported provider '{provider}'",
+        )
+    org_id = current_user.organization_id
+    model_name = payload.model.strip()
+
+    key_row = (
+        await db.execute(
+            select(VaultSecret).where(
+                VaultSecret.organization_id == org_id,
+                VaultSecret.category == "llm_api_key",
+                VaultSecret.provider == provider,
+            )
+        )
+    ).scalar_one_or_none()
+    if key_row is not None:
+        meta = dict(key_row.metadata_json or {})
+        meta["selected_model"] = model_name
+        key_row.metadata_json = meta
+
+    pref_row = (
+        await db.execute(
+            select(VaultSecret).where(
+                VaultSecret.organization_id == org_id,
+                VaultSecret.category == "llm_provider_pref",
+                VaultSecret.provider == provider,
+            )
+        )
+    ).scalar_one_or_none()
+    if pref_row is not None:
+        pref_row.metadata_json = {"selected_model": model_name}
+    else:
+        vault = get_vault()
+        db.add(
+            VaultSecret(
+                organization_id=org_id,
+                category="llm_provider_pref",
+                provider=provider,
+                name=f"{provider}_model_pref",
+                ciphertext=vault.encrypt(model_name, aad=org_id),
+                masked_preview=model_name,
+                metadata_json={"selected_model": model_name},
+            )
+        )
+
+    db.add(
+        AuditLog(
+            organization_id=org_id,
+            user_id=current_user.id,
+            action="vault.model_selected",
+            severity="info",
+            message=f"Selected default model '{model_name}' for provider '{provider}'",
+        )
+    )
+    await db.commit()
+    return {"provider": provider, "selected_model": model_name}
+
+
 @router.get("/providers")
 async def list_providers(
     current_user: User = Depends(get_current_user),
@@ -103,19 +187,35 @@ async def list_providers(
         await db.execute(
             select(VaultSecret).where(
                 VaultSecret.organization_id == current_user.organization_id,
-                VaultSecret.category == "llm_api_key",
+                VaultSecret.category.in_(["llm_api_key", "llm_provider_pref"]),
             )
         )
     ).scalars().all()
-    configured = {r.provider: r.masked_preview for r in rows}
+    configured: Dict[str, str] = {}
+    selected_models: Dict[str, str] = {}
+    for r in rows:
+        meta_model = (r.metadata_json or {}).get("selected_model")
+        if r.category == "llm_api_key":
+            configured[r.provider] = r.masked_preview
+            if isinstance(meta_model, str) and meta_model.strip():
+                selected_models[r.provider] = meta_model.strip()
+        elif r.category == "llm_provider_pref":
+            if r.provider not in selected_models and isinstance(meta_model, str) and meta_model.strip():
+                selected_models[r.provider] = meta_model.strip()
+
     providers = []
     for key, meta in SUPPORTED_PROVIDERS.items():
+        selected = selected_models.get(key) or meta["default_model"]
+        models = list(meta["models"])
+        if selected and selected not in models:
+            models.append(selected)
         providers.append(
             {
                 "id": key,
                 "label": meta["label"],
                 "default_model": meta["default_model"],
-                "models": meta["models"],
+                "selected_model": selected,
+                "models": models,
                 "configured": key in configured,
                 "masked_preview": configured.get(key),
                 "price_per_1m_input": meta["price_per_1m_input"],

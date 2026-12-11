@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from core.db import db_manager
 from core.vault import get_vault
+from integrations.live_state import sync_live_state_async
 from integrations.safety_proxy import SafetyProxyClient, safety_proxy_client
 from integrations.sandbox_client import SandboxClient, sandbox_client
 from llm.router import (
@@ -260,6 +261,7 @@ class TwoStepOrchestrator:
             {"from": None, "to": OrchestratorState.SCOPE_COMPILE.value, "step_mode": runtime.step_mode},
             run_id=run.id,
         )
+        await sync_live_state_async(organization_id, engagement_id)
 
         if auto_execute:
             runtime.task = asyncio.create_task(
@@ -319,10 +321,26 @@ class TwoStepOrchestrator:
             },
             run_id=runtime.run_id,
         )
+        await sync_live_state_async(runtime.organization_id, runtime.engagement_id)
 
     async def _load_stage_configs(self, engagement_id: str) -> Dict[str, StageRoutingConfig]:
         configs: Dict[str, StageRoutingConfig] = {}
+        vault_models: Dict[str, str] = {}
         async with db_manager.session() as db:
+            eng = await db.get(Engagement, engagement_id)
+            if eng is not None:
+                pref_rows = (
+                    await db.execute(
+                        select(VaultSecret).where(
+                            VaultSecret.organization_id == eng.organization_id,
+                            VaultSecret.category.in_(["llm_api_key", "llm_provider_pref"]),
+                        )
+                    )
+                ).scalars().all()
+                for pr in pref_rows:
+                    sm = (pr.metadata_json or {}).get("selected_model")
+                    if isinstance(sm, str) and sm.strip():
+                        vault_models[pr.provider] = sm.strip()
             res = await db.execute(
                 select(StageConfig).where(StageConfig.engagement_id == engagement_id)
             )
@@ -331,7 +349,7 @@ class TwoStepOrchestrator:
                 configs[r.stage_role] = StageRoutingConfig(
                     stage_role=r.stage_role,
                     provider=r.provider,
-                    model_name=r.model_name,
+                    model_name=r.model_name or vault_models.get(r.provider) or "",
                     temperature=r.temperature,
                     max_tokens=r.max_tokens,
                     budget_cap_usd=r.budget_cap_usd,
@@ -340,7 +358,10 @@ class TwoStepOrchestrator:
                 )
         for role, defaults in DEFAULT_STAGE_MATRIX.items():
             if role not in configs:
-                configs[role] = StageRoutingConfig(stage_role=role, **defaults)
+                resolved_defaults = dict(defaults)
+                if resolved_defaults["provider"] in vault_models:
+                    resolved_defaults["model_name"] = vault_models[resolved_defaults["provider"]]
+                configs[role] = StageRoutingConfig(stage_role=role, **resolved_defaults)
         return configs
 
     async def _resolve_org_provider_key(self, organization_id: str, provider: str) -> Optional[str]:
@@ -471,6 +492,7 @@ class TwoStepOrchestrator:
             },
             run_id=runtime.run_id,
         )
+        await sync_live_state_async(runtime.organization_id, runtime.engagement_id)
         return {
             "content": resp.content,
             "parsed": parsed,
@@ -1540,6 +1562,7 @@ class TwoStepOrchestrator:
             },
             run_id=runtime.run_id if runtime else None,
         )
+        await sync_live_state_async(organization_id, engagement_id)
         return {
             "engagement_id": engagement_id,
             "stage_role": stage_role or "global",
@@ -1615,6 +1638,7 @@ class TwoStepOrchestrator:
             },
             run_id=runtime.run_id if runtime else None,
         )
+        await sync_live_state_async(organization_id, engagement_id)
         return {
             "engagement_id": engagement_id,
             "state": OrchestratorState.KILLED.value,
@@ -1651,6 +1675,7 @@ class TwoStepOrchestrator:
             {"from": None, "to": OrchestratorState.FAILED.value, "error": error_message},
             run_id=runtime.run_id,
         )
+        await sync_live_state_async(runtime.organization_id, runtime.engagement_id)
 
 
 orchestrator = TwoStepOrchestrator()

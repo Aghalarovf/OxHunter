@@ -130,7 +130,32 @@ export interface GuardrailEvent {
   actor: string;
 }
 
+export interface OrchestratorChatMessage {
+  id: string;
+  role: "operator" | "orchestrator";
+  message: string;
+  engagement_id?: string | null;
+  stage_role: StageRole;
+  provider?: string | null;
+  model_name?: string | null;
+  tokens?: number;
+  cost_usd?: number;
+  directive_applied?: boolean;
+  created_at?: string | null;
+}
+
+export interface OrchestratorChatResponse {
+  operator_message: OrchestratorChatMessage;
+  reply: OrchestratorChatMessage | null;
+  directive_applied: boolean;
+  llm_status: "ok" | "unconfigured" | "error";
+  llm_error?: string | null;
+  source_file: string;
+}
+
 export interface DashboardSummary {
+  source_file?: string;
+  generated_at?: string;
   active_hunts: number;
   running_waves: number;
   verified_findings: number;
@@ -143,6 +168,7 @@ export interface DashboardSummary {
   telemetry_series: TelemetryPoint[];
   engagements: EngagementSummary[];
   recent_guardrail_events: GuardrailEvent[];
+  orchestrator_messages: OrchestratorChatMessage[];
 }
 
 export interface WaveWorker {
@@ -187,6 +213,8 @@ export interface SurfaceGraphEdge {
 }
 
 export interface SurfaceGraphData {
+  source_file?: string;
+  updated_at?: string;
   nodes: SurfaceGraphNode[];
   edges: SurfaceGraphEdge[];
 }
@@ -270,6 +298,9 @@ export interface VaultEntry {
   label: string;
   configured: boolean;
   fingerprint: string;
+  selected_model: string;
+  default_model: string;
+  models: string[];
   updated_at?: string;
   is_url?: boolean;
 }
