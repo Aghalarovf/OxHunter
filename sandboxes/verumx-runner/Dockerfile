@@ -15,10 +15,11 @@
 #   docker compose --profile sandbox build verumx-runner
 # ==============================================================================
 
-FROM golang:1.23-bookworm AS go-tools
+FROM golang:bookworm AS go-tools
 
 ENV CGO_ENABLED=0 \
-    GOBIN=/out/bin
+    GOBIN=/out/bin \
+    GOTOOLCHAIN=auto
 
 RUN mkdir -p /out/bin && \
     go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest && \
