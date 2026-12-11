@@ -1736,7 +1736,7 @@ class TwoStepOrchestrator:
                 await db.execute(
                     select(WaveJob)
                     .where(WaveJob.run_id == runtime.run_id, WaveJob.wave_number == 1)
-                    .order_by(WaveJob.created_at.asc())
+                    .order_by(WaveJob.started_at.asc())
                 )
             ).scalars().all()
             for wr in w_rows[:16]:
