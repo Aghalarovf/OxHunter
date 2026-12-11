@@ -217,9 +217,9 @@ export default function NewEngagementWizardPage() {
   };
 
   const handleLaunch = async () => {
-    setLaunching(true);
     setValidationError(null);
-    const inScope = inScopeText
+    const effectiveScopeSource = inScopeText.trim() || nakedDomains.trim();
+    const inScope = effectiveScopeSource
       .split(/\r?\n|,/)
       .map((s) => s.trim())
       .filter(Boolean);
@@ -227,6 +227,18 @@ export default function NewEngagementWizardPage() {
       .split(/\r?\n|,/)
       .map((s) => s.trim())
       .filter(Boolean);
+
+    if (!name.trim()) {
+      setValidationError(t("wizard.validationNameRequired"));
+      setStep(1);
+      return;
+    }
+    if (inScope.length === 0 && !rawDump.trim()) {
+      setValidationError(t("wizard.validationScopeRequired"));
+      setStep(2);
+      return;
+    }
+    setLaunching(true);
 
     try {
       const res = await createAndStartEngagement({
@@ -277,7 +289,12 @@ export default function NewEngagementWizardPage() {
               <button
                 key={s.num}
                 type="button"
-                onClick={() => setStep(s.num)}
+                onClick={() => {
+                  if (nakedDomains.trim() && !inScopeText.trim()) {
+                    setInScopeText(nakedDomains.trim());
+                  }
+                  setStep(s.num);
+                }}
                 className={`p-3.5 rounded-xl border text-left transition-colors ${
                   isCurrent
                     ? "bg-tactical-cyan/12 border-tactical-cyan/50 text-white"
