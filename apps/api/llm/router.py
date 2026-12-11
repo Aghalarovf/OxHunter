@@ -844,13 +844,18 @@ class HybridLLMRouter:
                 data = await resp.json()
                 if resp.status >= 400:
                     raise RuntimeError(f"{cfg.provider} API error {resp.status}: {data}")
-                choices = data.get("choices", [])
-                text = choices[0].get("message", {}).get("content", "") if choices else ""
-                usage = data.get("usage", {})
+                choices = data.get("choices") or []
+                first_choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                msg_obj = first_choice.get("message") or {}
+                raw_content = msg_obj.get("content")
+                if raw_content is None:
+                    raw_content = msg_obj.get("reasoning") or ""
+                text = str(raw_content) if raw_content is not None else ""
+                usage = data.get("usage") or {}
                 return (
                     text,
-                    int(usage.get("prompt_tokens", 0)),
-                    int(usage.get("completion_tokens", 0)),
+                    int(usage.get("prompt_tokens") or 0),
+                    int(usage.get("completion_tokens") or 0),
                 )
 
     async def _call_ollama(

@@ -618,7 +618,7 @@ class TwoStepOrchestrator:
                 "tokens": resp.total_tokens,
                 "cost_usd": resp.cost_usd,
                 "injected_objectives": resp.injected_objectives,
-                "thought": resp.content[:800],
+                "thought": str(resp.content or "")[:800],
             },
             run_id=runtime.run_id,
         )
@@ -1641,8 +1641,19 @@ class TwoStepOrchestrator:
         tasks = [asyncio.create_task(_worker(i, p, k)) for i, (p, k) in enumerate(slices)]
         runtime.worker_tasks.update(tasks)
         try:
-            gathered = await asyncio.gather(*tasks)
+            gathered = await asyncio.gather(*tasks, return_exceptions=True)
             for item in gathered:
+                if isinstance(item, Exception):
+                    await self.bus.publish(
+                        runtime.engagement_id,
+                        "agent_thought",
+                        {
+                            "stage_role": "wave_hunter",
+                            "thought": f"Wave worker error (recovered): {item}",
+                        },
+                        run_id=runtime.run_id,
+                    )
+                    continue
                 if item is not None:
                     candidates.append(item)
         finally:
