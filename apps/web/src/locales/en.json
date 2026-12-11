@@ -240,7 +240,12 @@
     "orchestratorQuickAuth": "Focus auth mapper on privilege escalation & CSRF checks",
     "orchestratorResizeHint": "Drag to resize chat height",
     "orchestratorHeightDecrease": "Decrease chat height",
-    "orchestratorHeightIncrease": "Increase chat height"
+    "orchestratorHeightIncrease": "Increase chat height",
+    "orchestratorThreadsTitle": "Chat History",
+    "orchestratorNewThread": "New Chat",
+    "orchestratorThreadsEmpty": "No saved conversations yet.",
+    "orchestratorThreadDelete": "Delete conversation",
+    "orchestratorThreadMessages": "{{count}} msgs"
   },
   "wizard": {
     "pageTitle": "New Engagement Wizard",

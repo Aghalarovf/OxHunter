@@ -184,3 +184,75 @@ def test_orchestrator_chat_steering_and_fail_closed(
     msgs = r_cc.json()["orchestrator_messages"]
     assert any(m["role"] == "operator" for m in msgs)
     assert any(m["role"] == "orchestrator" and m["model_name"] == "gpt-4.1-mini" for m in msgs)
+
+
+def test_orchestrator_multi_thread_persistence_and_switching(
+    client: TestClient, auth_headers: Dict[str, str]
+) -> None:
+    # Create Thread A and Thread B
+    r_a = client.post(
+        "/api/v1/dashboard/orchestrator/threads",
+        headers=auth_headers,
+        json={"title": "IDOR Recon Thread", "stage_role": "recon"},
+    )
+    assert r_a.status_code == 201, r_a.text
+    thread_a_id = r_a.json()["id"]
+
+    r_b = client.post(
+        "/api/v1/dashboard/orchestrator/threads",
+        headers=auth_headers,
+        json={"title": "Auth Bypass Thread", "stage_role": "auth_mapper"},
+    )
+    assert r_b.status_code == 201, r_b.text
+    thread_b_id = r_b.json()["id"]
+
+    # Send distinct messages into Thread A and Thread B
+    client.post(
+        "/api/v1/dashboard/orchestrator/chat",
+        headers=auth_headers,
+        json={"thread_id": thread_a_id, "message": "Map /api/v1/invoices", "stage_role": "recon"},
+    )
+    client.post(
+        "/api/v1/dashboard/orchestrator/chat",
+        headers=auth_headers,
+        json={"thread_id": thread_b_id, "message": "Check CSRF on /admin", "stage_role": "auth_mapper"},
+    )
+
+    # Switch back to Thread A and verify isolated persisted history
+    r_get_a = client.get(
+        f"/api/v1/dashboard/orchestrator/threads/{thread_a_id}", headers=auth_headers
+    )
+    assert r_get_a.status_code == 200
+    assert len(r_get_a.json()["messages"]) == 1
+    assert r_get_a.json()["messages"][0]["message"] == "Map /api/v1/invoices"
+
+    # Switch to Thread B and verify isolated persisted history
+    r_get_b = client.get(
+        f"/api/v1/dashboard/orchestrator/threads/{thread_b_id}", headers=auth_headers
+    )
+    assert r_get_b.status_code == 200
+    assert len(r_get_b.json()["messages"]) == 1
+    assert r_get_b.json()["messages"][0]["message"] == "Check CSRF on /admin"
+
+    # Rename Thread A and verify list + command_center.json reflect both threads
+    r_ren = client.patch(
+        f"/api/v1/dashboard/orchestrator/threads/{thread_a_id}",
+        headers=auth_headers,
+        json={"title": "Invoices IDOR Hunt"},
+    )
+    assert r_ren.status_code == 200
+    assert r_ren.json()["title"] == "Invoices IDOR Hunt"
+
+    r_list = client.get("/api/v1/dashboard/orchestrator/threads", headers=auth_headers)
+    assert r_list.status_code == 200
+    titles = {t["id"]: t["title"] for t in r_list.json()["threads"]}
+    assert titles[thread_a_id] == "Invoices IDOR Hunt"
+    assert titles[thread_b_id] == "Auth Bypass Thread"
+
+    # Delete Thread B and confirm Thread A remains intact
+    r_del = client.delete(
+        f"/api/v1/dashboard/orchestrator/threads/{thread_b_id}", headers=auth_headers
+    )
+    assert r_del.status_code == 204
+    r_list2 = client.get("/api/v1/dashboard/orchestrator/threads", headers=auth_headers)
+    assert [t["id"] for t in r_list2.json()["threads"]] == [thread_a_id]

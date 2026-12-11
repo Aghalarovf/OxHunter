@@ -9,6 +9,7 @@ import {
   Cpu,
   FileJson2,
   GripHorizontal,
+  MessageSquare,
   Minus,
   Plus,
   RefreshCw,
@@ -16,6 +17,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Trash2,
   User as UserIcon,
   Zap,
 } from "lucide-react";
@@ -34,7 +36,14 @@ import {
 import { AppShell } from "@/components/AppShell";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { useI18n } from "@/lib/i18n";
-import { ApiError, fetchDashboardSummary, sendOrchestratorChat } from "@/lib/api";
+import {
+  ApiError,
+  createOrchestratorThread,
+  deleteOrchestratorThread,
+  fetchDashboardSummary,
+  fetchOrchestratorThread,
+  sendOrchestratorChat,
+} from "@/lib/api";
 import { STAGE_ROLES_ORDER } from "@/lib/models-catalog";
 import type { DashboardSummary, OrchestratorChatMessage, SeverityLevel, StageRole } from "@/lib/types";
 import { cn, formatCompactNumber, formatCurrency } from "@/lib/utils";
@@ -66,6 +75,8 @@ const EMPTY_DASHBOARD: DashboardSummary = {
   telemetry_series: [],
   engagements: [],
   recent_guardrail_events: [],
+  active_thread_id: null,
+  orchestrator_threads: [],
   orchestrator_messages: [],
 };
 
@@ -77,6 +88,9 @@ export default function CommandCenterPage() {
   const [apiError, setApiError] = useState<string | null>(null);
 
   // Orchestrator Command & AI Steering state
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [threadMessages, setThreadMessages] = useState<OrchestratorChatMessage[]>([]);
+  const [loadingThread, setLoadingThread] = useState(false);
   const [chatTargetId, setChatTargetId] = useState<string>("");
   const [chatStage, setChatStage] = useState<StageRole>("coordinator");
   const [injectDirective, setInjectDirective] = useState(true);
@@ -86,6 +100,80 @@ export default function CommandCenterPage() {
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatHeight, setChatHeight] = useState<number>(240);
   const draggingRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const activeThreadIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeThreadIdRef.current = activeThreadId;
+  }, [activeThreadId]);
+
+  const selectThread = useCallback(async (threadId: string) => {
+    setLoadingThread(true);
+    setChatError(null);
+    try {
+      const detail = await fetchOrchestratorThread(threadId);
+      setActiveThreadId(detail.id);
+      setThreadMessages(detail.messages || []);
+      if (detail.engagement_id !== undefined) {
+        setChatTargetId(detail.engagement_id || "");
+      }
+      if (detail.stage_role) {
+        setChatStage(detail.stage_role);
+      }
+      try {
+        window.localStorage.setItem("oxhunter_active_chat_thread_id", detail.id);
+      } catch {
+        // Ignore storage write errors
+      }
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setChatError(t("common.requestFailed", { detail }));
+    } finally {
+      setLoadingThread(false);
+    }
+  }, [t]);
+
+  const handleNewThread = async () => {
+    setChatError(null);
+    setChatNotice(null);
+    try {
+      const created = await createOrchestratorThread({
+        engagement_id: chatTargetId || null,
+        stage_role: chatStage,
+      });
+      setActiveThreadId(created.id);
+      setThreadMessages([]);
+      try {
+        window.localStorage.setItem("oxhunter_active_chat_thread_id", created.id);
+      } catch {
+        // Ignore storage write errors
+      }
+      void loadSummary(true);
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setChatError(t("common.requestFailed", { detail }));
+    }
+  };
+
+  const handleDeleteThread = async (threadId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setChatError(null);
+    try {
+      await deleteOrchestratorThread(threadId);
+      if (activeThreadIdRef.current === threadId) {
+        setActiveThreadId(null);
+        setThreadMessages([]);
+        try {
+          window.localStorage.removeItem("oxhunter_active_chat_thread_id");
+        } catch {
+          // Ignore storage errors
+        }
+      }
+      void loadSummary(true);
+    } catch (err) {
+      const detail = err instanceof ApiError ? err.detail : t("auth.errorApiUnreachable");
+      setChatError(t("common.requestFailed", { detail }));
+    }
+  };
 
   useEffect(() => {
     try {
@@ -133,6 +221,28 @@ export default function CommandCenterPage() {
       try {
         const summary = await fetchDashboardSummary(true);
         setData(summary);
+        const currentId = activeThreadIdRef.current;
+        if (!currentId) {
+          let storedId: string | null = null;
+          try {
+            storedId = window.localStorage.getItem("oxhunter_active_chat_thread_id");
+          } catch {
+            storedId = null;
+          }
+          const matchedStored = storedId
+            ? summary.orchestrator_threads.find((th) => th.id === storedId)
+            : null;
+          if (matchedStored) {
+            void selectThread(matchedStored.id);
+          } else if (summary.active_thread_id) {
+            setActiveThreadId(summary.active_thread_id);
+            setThreadMessages(summary.orchestrator_messages);
+          } else {
+            setThreadMessages(summary.orchestrator_messages);
+          }
+        } else if (summary.active_thread_id === currentId) {
+          setThreadMessages(summary.orchestrator_messages);
+        }
       } catch (err) {
         if (err instanceof ApiError) {
           setApiError(
@@ -170,16 +280,24 @@ export default function CommandCenterPage() {
     try {
       const res = await sendOrchestratorChat({
         message: text,
+        thread_id: activeThreadId,
         engagement_id: chatTargetId || null,
         stage_role: chatStage,
         inject_as_objective: Boolean(chatTargetId && injectDirective),
       });
-      const appended: OrchestratorChatMessage[] = [res.operator_message];
-      if (res.reply) appended.push(res.reply);
-      setData((prev) => ({
-        ...prev,
-        orchestrator_messages: [...prev.orchestrator_messages, ...appended].slice(-50),
-      }));
+      setActiveThreadId(res.thread_id);
+      try {
+        window.localStorage.setItem("oxhunter_active_chat_thread_id", res.thread_id);
+      } catch {
+        // Ignore storage write errors
+      }
+      if (res.thread?.messages) {
+        setThreadMessages(res.thread.messages);
+      } else {
+        const appended: OrchestratorChatMessage[] = [res.operator_message];
+        if (res.reply) appended.push(res.reply);
+        setThreadMessages((prev) => [...prev, ...appended].slice(-200));
+      }
       setChatInput("");
       if (res.llm_status !== "ok" && res.llm_error) {
         setChatNotice(
@@ -332,70 +450,153 @@ export default function CommandCenterPage() {
             </div>
           </div>
 
-          <div
-            style={{ height: `${chatHeight}px` }}
-            className="p-4 space-y-2.5 overflow-y-auto bg-[#080B12] font-mono text-xs"
-          >
-            {data.orchestrator_messages.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-center text-slate-500">
-                {t("dashboard.orchestratorEmpty")}
+          <div className="flex flex-col lg:flex-row">
+            {/* Persistent Conversation History Switcher */}
+            <aside
+              style={{ height: `${chatHeight}px` }}
+              className="lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-obsidian-border bg-[#070A10] flex flex-col overflow-hidden"
+            >
+              <div className="px-3 py-2 border-b border-obsidian-border flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 text-[11px] font-mono uppercase tracking-wider text-slate-400">
+                  <MessageSquare className="h-3.5 w-3.5 text-tactical-cyan" />
+                  <span>{t("dashboard.orchestratorThreadsTitle")}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleNewThread}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-tactical-cyan/15 hover:bg-tactical-cyan/25 border border-tactical-cyan/40 text-[11px] font-mono text-tactical-cyan transition-colors"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>{t("dashboard.orchestratorNewThread")}</span>
+                </button>
               </div>
-            ) : (
-              data.orchestrator_messages.map((msg) => {
-                const isOp = msg.role === "operator";
-                return (
-                  <div
-                    key={msg.id}
-                    className={cn(
-                      "p-3 rounded-lg border space-y-1.5",
-                      isOp
-                        ? "bg-tactical-cyan/8 border-tactical-cyan/35 ml-6"
-                        : "bg-obsidian-card border-obsidian-border mr-6"
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                      <div className="flex items-center gap-2">
-                        {isOp ? (
-                          <UserIcon className="h-3.5 w-3.5 text-tactical-cyan" />
-                        ) : (
-                          <Bot className="h-3.5 w-3.5 text-tactical-emerald" />
-                        )}
-                        <span
-                          className={
-                            isOp
-                              ? "text-tactical-cyan font-semibold"
-                              : "text-tactical-emerald font-semibold"
-                          }
-                        >
-                          {isOp
-                            ? t("dashboard.orchestratorOperatorLabel")
-                            : t("dashboard.orchestratorAgentLabel")}
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-slate-400">
-                          {tDynamic(`roles.${msg.stage_role}`)}
-                        </span>
-                        {msg.provider && msg.model_name && (
-                          <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
-                            {msg.provider}/{msg.model_name}
-                          </span>
-                        )}
-                        {msg.directive_applied && (
-                          <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald">
-                            {t("dashboard.orchestratorDirectiveApplied")}
-                          </span>
-                        )}
-                      </div>
-                      <span className="text-slate-500">
-                        {msg.created_at ? msg.created_at.slice(11, 19) : ""}
-                      </span>
-                    </div>
-                    <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">
-                      {msg.message}
-                    </div>
+
+              <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
+                {data.orchestrator_threads.length === 0 ? (
+                  <div className="p-3 text-center font-mono text-[11px] text-slate-500">
+                    {t("dashboard.orchestratorThreadsEmpty")}
                   </div>
-                );
-              })
-            )}
+                ) : (
+                  data.orchestrator_threads.map((th) => {
+                    const isActive = activeThreadId === th.id;
+                    return (
+                      <div
+                        key={th.id}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => void selectThread(th.id)}
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter" || ev.key === " ") {
+                            ev.preventDefault();
+                            void selectThread(th.id);
+                          }
+                        }}
+                        className={cn(
+                          "group p-2.5 rounded-lg border cursor-pointer transition-colors space-y-1",
+                          isActive
+                            ? "bg-tactical-cyan/12 border-tactical-cyan/45 text-white"
+                            : "bg-obsidian-card/60 border-obsidian-border text-slate-300 hover:bg-obsidian-elevated"
+                        )}
+                      >
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div className="text-xs font-medium leading-snug truncate">
+                            {th.title}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={(ev) => void handleDeleteThread(th.id, ev)}
+                            title={t("dashboard.orchestratorThreadDelete")}
+                            aria-label={t("dashboard.orchestratorThreadDelete")}
+                            className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-slate-500 hover:text-tactical-crimson transition-opacity shrink-0"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-slate-500">
+                          <span>
+                            {t("dashboard.orchestratorThreadMessages", {
+                              count: th.message_count,
+                            })}
+                          </span>
+                          <span>{th.updated_at ? th.updated_at.slice(11, 16) : ""}</span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </aside>
+
+            {/* Active Conversation Stream */}
+            <div
+              style={{ height: `${chatHeight}px` }}
+              className="flex-1 p-4 space-y-2.5 overflow-y-auto bg-[#080B12] font-mono text-xs"
+            >
+              {loadingThread ? (
+                <div className="h-full flex items-center justify-center text-slate-400">
+                  {t("app.loading")}
+                </div>
+              ) : threadMessages.length === 0 ? (
+                <div className="h-full flex items-center justify-center text-center text-slate-500">
+                  {t("dashboard.orchestratorEmpty")}
+                </div>
+              ) : (
+                threadMessages.map((msg) => {
+                  const isOp = msg.role === "operator";
+                  return (
+                    <div
+                      key={msg.id}
+                      className={cn(
+                        "p-3 rounded-lg border space-y-1.5",
+                        isOp
+                          ? "bg-tactical-cyan/8 border-tactical-cyan/35 ml-6"
+                          : "bg-obsidian-card border-obsidian-border mr-6"
+                      )}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-2">
+                          {isOp ? (
+                            <UserIcon className="h-3.5 w-3.5 text-tactical-cyan" />
+                          ) : (
+                            <Bot className="h-3.5 w-3.5 text-tactical-emerald" />
+                          )}
+                          <span
+                            className={
+                              isOp
+                                ? "text-tactical-cyan font-semibold"
+                                : "text-tactical-emerald font-semibold"
+                            }
+                          >
+                            {isOp
+                              ? t("dashboard.orchestratorOperatorLabel")
+                              : t("dashboard.orchestratorAgentLabel")}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-slate-400">
+                            {tDynamic(`roles.${msg.stage_role}`)}
+                          </span>
+                          {msg.provider && msg.model_name && (
+                            <span className="px-1.5 py-0.5 rounded bg-tactical-indigo/20 border border-tactical-indigo/40 text-indigo-200">
+                              {msg.provider}/{msg.model_name}
+                            </span>
+                          )}
+                          {msg.directive_applied && (
+                            <span className="px-1.5 py-0.5 rounded bg-tactical-emerald/15 border border-tactical-emerald/40 text-tactical-emerald">
+                              {t("dashboard.orchestratorDirectiveApplied")}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-slate-500">
+                          {msg.created_at ? msg.created_at.slice(11, 19) : ""}
+                        </span>
+                      </div>
+                      <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">
+                        {msg.message}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
 
           {chatNotice && (

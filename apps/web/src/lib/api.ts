@@ -17,6 +17,8 @@ import type {
   OrchestratorChatMessage,
   OrchestratorChatResponse,
   OrchestratorState,
+  OrchestratorThreadDetail,
+  OrchestratorThreadSummary,
   OxBurpJsEntry,
   ReasoningEvent,
   SeverityLevel,
@@ -329,6 +331,8 @@ export async function fetchDashboardSummary(refresh = true): Promise<DashboardSu
   const rawAudit = (raw.recent_audit as Array<Record<string, unknown>> | undefined) || [];
   const rawOrchMsgs =
     (raw.orchestrator_messages as Array<Record<string, unknown>> | undefined) || [];
+  const rawOrchThreads =
+    (raw.orchestrator_threads as Array<Record<string, unknown>> | undefined) || [];
 
   const engagements: EngagementSummary[] = rawEngs.map((e) => {
     const cov = (e.coverage as { mapped?: number; deep?: number; unknown?: number }) || {};
@@ -416,6 +420,19 @@ export async function fetchDashboardSummary(refresh = true): Promise<DashboardSu
     created_at: m.created_at ? String(m.created_at) : null,
   }));
 
+  const orchestrator_threads: OrchestratorThreadSummary[] = rawOrchThreads.map((th, idx) => ({
+    id: String(th.id || `thread-${idx}`),
+    title: String(th.title || "Untitled Session"),
+    engagement_id: th.engagement_id ? String(th.engagement_id) : null,
+    stage_role: (th.stage_role as StageRole) || "coordinator",
+    message_count: Number(th.message_count || 0),
+    total_tokens: Number(th.total_tokens || 0),
+    total_cost_usd: Number(th.total_cost_usd || 0),
+    last_message_preview: String(th.last_message_preview || ""),
+    created_at: th.created_at ? String(th.created_at) : null,
+    updated_at: th.updated_at ? String(th.updated_at) : null,
+  }));
+
   return {
     source_file: raw.source_file ? String(raw.source_file) : "command_center.json",
     generated_at: raw.generated_at ? String(raw.generated_at) : undefined,
@@ -436,12 +453,44 @@ export async function fetchDashboardSummary(refresh = true): Promise<DashboardSu
     telemetry_series,
     engagements,
     recent_guardrail_events,
+    active_thread_id: raw.active_thread_id ? String(raw.active_thread_id) : null,
+    orchestrator_threads,
     orchestrator_messages,
   };
 }
 
+export async function createOrchestratorThread(payload?: {
+  title?: string;
+  engagement_id?: string | null;
+  stage_role?: StageRole;
+}): Promise<OrchestratorThreadDetail> {
+  return apiFetch<OrchestratorThreadDetail>("/dashboard/orchestrator/threads", {
+    method: "POST",
+    body: JSON.stringify({
+      title: payload?.title || undefined,
+      engagement_id: payload?.engagement_id || null,
+      stage_role: payload?.stage_role || "coordinator",
+    }),
+  });
+}
+
+export async function fetchOrchestratorThread(
+  threadId: string
+): Promise<OrchestratorThreadDetail> {
+  return apiFetch<OrchestratorThreadDetail>(
+    `/dashboard/orchestrator/threads/${encodeURIComponent(threadId)}`
+  );
+}
+
+export async function deleteOrchestratorThread(threadId: string): Promise<void> {
+  await apiFetch(`/dashboard/orchestrator/threads/${encodeURIComponent(threadId)}`, {
+    method: "DELETE",
+  });
+}
+
 export async function sendOrchestratorChat(payload: {
   message: string;
+  thread_id?: string | null;
   engagement_id?: string | null;
   stage_role?: StageRole;
   inject_as_objective?: boolean;
@@ -452,6 +501,7 @@ export async function sendOrchestratorChat(payload: {
       method: "POST",
       body: JSON.stringify({
         message: payload.message,
+        thread_id: payload.thread_id || null,
         engagement_id: payload.engagement_id || null,
         stage_role: payload.stage_role || "coordinator",
         inject_as_objective: payload.inject_as_objective ?? true,

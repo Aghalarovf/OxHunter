@@ -10,7 +10,13 @@ from core.db import get_db
 from core.security import get_current_user
 from core.vault import get_vault
 from integrations.live_state import (
+    append_chat_messages,
+    create_chat_thread,
+    delete_chat_thread,
+    get_chat_thread,
+    list_chat_threads,
     read_command_center_json,
+    rename_chat_thread,
     sync_attack_surface_graph_json,
     sync_command_center_json,
 )
@@ -22,7 +28,11 @@ from llm.router import (
     llm_router,
 )
 from models.entities import AuditLog, Engagement, User, VaultSecret
-from models.schemas import OrchestratorChatRequest
+from models.schemas import (
+    OrchestratorChatRequest,
+    OrchestratorThreadCreate,
+    OrchestratorThreadRename,
+)
 from orchestrator.state_machine import orchestrator
 
 router = APIRouter(prefix="/api/v1/dashboard", tags=["dashboard"])
@@ -60,13 +70,87 @@ async def get_command_center_json_file(
     return snapshot
 
 
+@router.get("/orchestrator/threads")
+async def get_orchestrator_threads(
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return list_chat_threads(current_user.organization_id)
+
+
+@router.post("/orchestrator/threads", status_code=status.HTTP_201_CREATED)
+async def create_orchestrator_thread(
+    payload: OrchestratorThreadCreate,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    org_id = current_user.organization_id
+    thread = create_chat_thread(
+        organization_id=org_id,
+        title=payload.title,
+        engagement_id=payload.engagement_id,
+        stage_role=payload.stage_role,
+    )
+    await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    return thread
+
+
+@router.get("/orchestrator/threads/{thread_id}")
+async def get_orchestrator_thread_detail(
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+) -> Dict[str, Any]:
+    thread = get_chat_thread(current_user.organization_id, thread_id)
+    if thread is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat thread not found")
+    return thread
+
+
+@router.patch("/orchestrator/threads/{thread_id}")
+async def rename_orchestrator_thread(
+    thread_id: str,
+    payload: OrchestratorThreadRename,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    org_id = current_user.organization_id
+    thread = rename_chat_thread(org_id, thread_id, payload.title)
+    if thread is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat thread not found")
+    await sync_command_center_json(db, org_id, include_proxy_rps=False)
+    return thread
+
+
+@router.delete("/orchestrator/threads/{thread_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def remove_orchestrator_thread(
+    thread_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> None:
+    org_id = current_user.organization_id
+    deleted = delete_chat_thread(org_id, thread_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat thread not found")
+    await sync_command_center_json(db, org_id, include_proxy_rps=False)
+
+
 @router.get("/orchestrator/chat")
 async def list_orchestrator_chat(
+    thread_id: Optional[str] = Query(default=None),
     engagement_id: Optional[str] = Query(default=None),
     current_user: User = Depends(get_current_user),
     db: Any = Depends(get_db),
 ) -> Dict[str, Any]:
     org_id = current_user.organization_id
+    if thread_id:
+        thread = get_chat_thread(org_id, thread_id)
+        if thread is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat thread not found")
+        return {
+            "source_file": "command_center.json",
+            "thread_id": thread["id"],
+            "thread": thread,
+            "messages": list(thread.get("messages") or []),
+        }
     snapshot = read_command_center_json(org_id)
     if snapshot is None:
         snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
@@ -76,6 +160,8 @@ async def list_orchestrator_chat(
     return {
         "source_file": snapshot.get("source_file", "command_center.json"),
         "generated_at": snapshot.get("generated_at"),
+        "active_thread_id": snapshot.get("active_thread_id"),
+        "threads": snapshot.get("orchestrator_threads") or [],
         "messages": messages,
     }
 
@@ -189,7 +275,12 @@ async def chat_with_orchestrator(
     await db.commit()
     await db.refresh(op_log)
 
-    # 3. Build concise live command_center.json context for the Orchestrator LLM
+    # 3. Build concise live command_center.json + thread history context for the Orchestrator LLM
+    prior_thread = get_chat_thread(org_id, payload.thread_id) if payload.thread_id else None
+    recent_history = [
+        {"role": m.get("role"), "message": str(m.get("message") or "")[:400]}
+        for m in ((prior_thread or {}).get("messages") or [])[-8:]
+    ]
     snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
     compact_context = {
         "kpis": snapshot.get("kpis"),
@@ -211,6 +302,7 @@ async def chat_with_orchestrator(
         "targeted_engagement": target_eng.name if target_eng else "global",
         "directive_injected": directive_applied,
         "stage_role": payload.stage_role or "coordinator",
+        "recent_thread_history": recent_history,
     }
 
     provider, model_name, api_key = await _resolve_chat_provider_and_model(
@@ -299,21 +391,35 @@ async def chat_with_orchestrator(
             llm_status = "error"
             llm_error = str(exc)
 
+    operator_record = {
+        "id": op_log.id,
+        "role": "operator",
+        "message": message_text,
+        "engagement_id": target_eng.id if target_eng else None,
+        "stage_role": payload.stage_role or "coordinator",
+        "directive_applied": directive_applied,
+        "created_at": op_log.created_at.isoformat() if op_log.created_at else None,
+    }
+    to_persist = [operator_record]
+    if reply_record is not None:
+        to_persist.append(reply_record)
+    saved_thread = append_chat_messages(
+        organization_id=org_id,
+        thread_id=payload.thread_id,
+        messages=to_persist,
+        engagement_id=target_eng.id if target_eng else None,
+        stage_role=payload.stage_role or "coordinator",
+    )
+
     # 4. Sync command_center.json & graph JSON after chat/directive
     updated_snapshot = await sync_command_center_json(db, org_id, include_proxy_rps=False)
     if target_eng is not None:
         await sync_attack_surface_graph_json(db, target_eng)
 
     return {
-        "operator_message": {
-            "id": op_log.id,
-            "role": "operator",
-            "message": message_text,
-            "engagement_id": target_eng.id if target_eng else None,
-            "stage_role": payload.stage_role or "coordinator",
-            "directive_applied": directive_applied,
-            "created_at": op_log.created_at.isoformat() if op_log.created_at else None,
-        },
+        "thread_id": saved_thread["id"],
+        "thread": saved_thread,
+        "operator_message": operator_record,
         "reply": reply_record,
         "directive_applied": directive_applied,
         "injection": injection_result,

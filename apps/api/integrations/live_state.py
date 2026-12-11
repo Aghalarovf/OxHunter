@@ -4,6 +4,7 @@ import asyncio
 import json
 import os
 import tempfile
+import uuid
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,180 @@ def get_command_center_json_path(organization_id: Optional[str] = None) -> Path:
         safe_org = "".join(c if c.isalnum() or c in "-_" else "_" for c in organization_id)
         return root / f".command_center_{safe_org}.json"
     return root / "command_center.json"
+
+
+def get_chat_threads_json_path(organization_id: str) -> Path:
+    root = Path(get_settings().engagements_dir)
+    safe_org = "".join(c if c.isalnum() or c in "-_" else "_" for c in organization_id)
+    return root / f"orchestrator_chats_{safe_org}.json"
+
+
+def _summarize_thread(thread: Dict[str, Any]) -> Dict[str, Any]:
+    msgs = thread.get("messages") or []
+    last_msg = msgs[-1] if msgs else None
+    return {
+        "id": thread["id"],
+        "title": thread.get("title") or "Untitled Session",
+        "engagement_id": thread.get("engagement_id"),
+        "stage_role": thread.get("stage_role") or "coordinator",
+        "message_count": len(msgs),
+        "total_tokens": int(thread.get("total_tokens") or 0),
+        "total_cost_usd": round(float(thread.get("total_cost_usd") or 0.0), 6),
+        "last_message_preview": (str(last_msg.get("message") or "")[:120] if last_msg else ""),
+        "created_at": thread.get("created_at"),
+        "updated_at": thread.get("updated_at"),
+    }
+
+
+def load_chat_store(organization_id: str) -> Dict[str, Any]:
+    path = get_chat_threads_json_path(organization_id)
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("threads"), list):
+                return data
+        except Exception:
+            pass
+    return {"schema_version": 1, "organization_id": organization_id, "active_thread_id": None, "threads": []}
+
+
+def save_chat_store(organization_id: str, store: Dict[str, Any]) -> None:
+    store["schema_version"] = 1
+    store["organization_id"] = organization_id
+    store["updated_at"] = datetime.now(timezone.utc).isoformat()
+    _atomic_write_json(get_chat_threads_json_path(organization_id), store)
+
+
+def list_chat_threads(organization_id: str) -> Dict[str, Any]:
+    store = load_chat_store(organization_id)
+    threads_sorted = sorted(
+        store.get("threads") or [],
+        key=lambda t: str(t.get("updated_at") or t.get("created_at") or ""),
+        reverse=True,
+    )
+    active_id = store.get("active_thread_id")
+    if active_id and not any(t.get("id") == active_id for t in threads_sorted):
+        active_id = threads_sorted[0]["id"] if threads_sorted else None
+    return {
+        "active_thread_id": active_id,
+        "threads": [_summarize_thread(t) for t in threads_sorted],
+    }
+
+
+def get_chat_thread(organization_id: str, thread_id: str) -> Optional[Dict[str, Any]]:
+    store = load_chat_store(organization_id)
+    for t in store.get("threads") or []:
+        if t.get("id") == thread_id:
+            return t
+    return None
+
+
+def create_chat_thread(
+    organization_id: str,
+    title: Optional[str] = None,
+    engagement_id: Optional[str] = None,
+    stage_role: str = "coordinator",
+) -> Dict[str, Any]:
+    store = load_chat_store(organization_id)
+    now = datetime.now(timezone.utc).isoformat()
+    thread = {
+        "id": str(uuid.uuid4()),
+        "title": (title or "").strip()[:160] or "New Orchestrator Chat",
+        "engagement_id": engagement_id,
+        "stage_role": stage_role or "coordinator",
+        "created_at": now,
+        "updated_at": now,
+        "total_tokens": 0,
+        "total_cost_usd": 0.0,
+        "messages": [],
+    }
+    store.setdefault("threads", []).insert(0, thread)
+    store["active_thread_id"] = thread["id"]
+    save_chat_store(organization_id, store)
+    return thread
+
+
+def append_chat_messages(
+    organization_id: str,
+    thread_id: Optional[str],
+    messages: List[Dict[str, Any]],
+    engagement_id: Optional[str] = None,
+    stage_role: str = "coordinator",
+) -> Dict[str, Any]:
+    store = load_chat_store(organization_id)
+    threads = store.setdefault("threads", [])
+    target: Optional[Dict[str, Any]] = None
+    if thread_id:
+        for t in threads:
+            if t.get("id") == thread_id:
+                target = t
+                break
+    now = datetime.now(timezone.utc).isoformat()
+    if target is None:
+        first_text = ""
+        for m in messages:
+            if m.get("role") == "operator" and m.get("message"):
+                first_text = str(m["message"]).strip()
+                break
+        auto_title = (first_text[:56] + "...") if len(first_text) > 56 else (first_text or "Orchestrator Chat")
+        target = {
+            "id": thread_id or str(uuid.uuid4()),
+            "title": auto_title,
+            "engagement_id": engagement_id,
+            "stage_role": stage_role or "coordinator",
+            "created_at": now,
+            "updated_at": now,
+            "total_tokens": 0,
+            "total_cost_usd": 0.0,
+            "messages": [],
+        }
+        threads.insert(0, target)
+    else:
+        if target.get("title") in {"", "New Orchestrator Chat", "Untitled Session"} and messages:
+            for m in messages:
+                if m.get("role") == "operator" and m.get("message"):
+                    ft = str(m["message"]).strip()
+                    target["title"] = (ft[:56] + "...") if len(ft) > 56 else ft
+                    break
+        if engagement_id is not None:
+            target["engagement_id"] = engagement_id
+        if stage_role:
+            target["stage_role"] = stage_role
+
+    for m in messages:
+        target.setdefault("messages", []).append(m)
+        target["total_tokens"] = int(target.get("total_tokens") or 0) + int(m.get("tokens") or 0)
+        target["total_cost_usd"] = round(
+            float(target.get("total_cost_usd") or 0.0) + float(m.get("cost_usd") or 0.0), 6
+        )
+    target["messages"] = target["messages"][-200:]
+    target["updated_at"] = now
+    store["active_thread_id"] = target["id"]
+    save_chat_store(organization_id, store)
+    return target
+
+
+def rename_chat_thread(organization_id: str, thread_id: str, title: str) -> Optional[Dict[str, Any]]:
+    store = load_chat_store(organization_id)
+    for t in store.get("threads") or []:
+        if t.get("id") == thread_id:
+            t["title"] = title.strip()[:160]
+            t["updated_at"] = datetime.now(timezone.utc).isoformat()
+            save_chat_store(organization_id, store)
+            return t
+    return None
+
+
+def delete_chat_thread(organization_id: str, thread_id: str) -> bool:
+    store = load_chat_store(organization_id)
+    before = len(store.get("threads") or [])
+    store["threads"] = [t for t in (store.get("threads") or []) if t.get("id") != thread_id]
+    if len(store["threads"]) == before:
+        return False
+    if store.get("active_thread_id") == thread_id:
+        store["active_thread_id"] = store["threads"][0]["id"] if store["threads"] else None
+    save_chat_store(organization_id, store)
+    return True
 
 
 def get_attack_surface_graph_json_path(engagement: Engagement) -> Path:
@@ -251,26 +426,45 @@ async def build_command_center_payload(
             }
         )
 
-    orchestrator_messages: List[Dict[str, Any]] = []
-    for a in reversed(audit_logs):
-        if a.action in {"orchestrator.chat_operator", "orchestrator.chat_reply"}:
-            details = a.details if isinstance(a.details, dict) else {}
-            orchestrator_messages.append(
-                {
-                    "id": a.id,
-                    "role": "operator" if a.action == "orchestrator.chat_operator" else "orchestrator",
-                    "message": a.message,
-                    "engagement_id": a.engagement_id,
-                    "stage_role": details.get("stage_role", "coordinator"),
-                    "provider": details.get("provider"),
-                    "model_name": details.get("model_name"),
-                    "tokens": details.get("tokens", 0),
-                    "cost_usd": details.get("cost_usd", 0.0),
-                    "directive_applied": bool(details.get("directive_applied", False)),
-                    "created_at": a.created_at.isoformat() if a.created_at else None,
-                }
-            )
-    orchestrator_messages = orchestrator_messages[-50:]
+    chat_store = load_chat_store(organization_id)
+    threads_list = sorted(
+        chat_store.get("threads") or [],
+        key=lambda t: str(t.get("updated_at") or t.get("created_at") or ""),
+        reverse=True,
+    )
+    active_thread_id = chat_store.get("active_thread_id")
+    active_thread: Optional[Dict[str, Any]] = None
+    for t in threads_list:
+        if t.get("id") == active_thread_id:
+            active_thread = t
+            break
+    if active_thread is None and threads_list:
+        active_thread = threads_list[0]
+        active_thread_id = active_thread.get("id")
+
+    if active_thread is not None:
+        orchestrator_messages = list(active_thread.get("messages") or [])[-50:]
+    else:
+        orchestrator_messages = []
+        for a in reversed(audit_logs):
+            if a.action in {"orchestrator.chat_operator", "orchestrator.chat_reply"}:
+                details = a.details if isinstance(a.details, dict) else {}
+                orchestrator_messages.append(
+                    {
+                        "id": a.id,
+                        "role": "operator" if a.action == "orchestrator.chat_operator" else "orchestrator",
+                        "message": a.message,
+                        "engagement_id": a.engagement_id,
+                        "stage_role": details.get("stage_role", "coordinator"),
+                        "provider": details.get("provider"),
+                        "model_name": details.get("model_name"),
+                        "tokens": details.get("tokens", 0),
+                        "cost_usd": details.get("cost_usd", 0.0),
+                        "directive_applied": bool(details.get("directive_applied", False)),
+                        "created_at": a.created_at.isoformat() if a.created_at else None,
+                    }
+                )
+        orchestrator_messages = orchestrator_messages[-50:]
 
     return {
         "schema_version": 1,
@@ -302,6 +496,8 @@ async def build_command_center_payload(
             }
             for a in audit_logs[:15]
         ],
+        "active_thread_id": active_thread_id,
+        "orchestrator_threads": [_summarize_thread(t) for t in threads_list],
         "orchestrator_messages": orchestrator_messages,
     }
 

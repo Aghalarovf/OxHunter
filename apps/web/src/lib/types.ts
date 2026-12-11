@@ -144,7 +144,26 @@ export interface OrchestratorChatMessage {
   created_at?: string | null;
 }
 
+export interface OrchestratorThreadSummary {
+  id: string;
+  title: string;
+  engagement_id?: string | null;
+  stage_role: StageRole;
+  message_count: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  last_message_preview: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface OrchestratorThreadDetail extends OrchestratorThreadSummary {
+  messages: OrchestratorChatMessage[];
+}
+
 export interface OrchestratorChatResponse {
+  thread_id: string;
+  thread?: OrchestratorThreadDetail;
   operator_message: OrchestratorChatMessage;
   reply: OrchestratorChatMessage | null;
   directive_applied: boolean;
@@ -168,6 +187,8 @@ export interface DashboardSummary {
   telemetry_series: TelemetryPoint[];
   engagements: EngagementSummary[];
   recent_guardrail_events: GuardrailEvent[];
+  active_thread_id?: string | null;
+  orchestrator_threads: OrchestratorThreadSummary[];
   orchestrator_messages: OrchestratorChatMessage[];
 }
 
