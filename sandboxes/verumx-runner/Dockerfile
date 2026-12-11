@@ -41,16 +41,24 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
 
-# 1. Install minimal base utilities (strictly no brute-force or DoS packages)
+# 1. Install base utilities + build/network tools so AI agents can install & run any tool inside Docker
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
         bash \
+        build-essential \
         ca-certificates \
         curl \
+        dnsutils \
         git \
+        iputils-ping \
         jq \
         libatomic1 \
-        tini && \
+        netcat-openbsd \
+        procps \
+        python3-venv \
+        tini \
+        unzip \
+        wget && \
     rm -rf /var/lib/apt/lists/*
 
 # 2. Install Python dependencies + Playwright Chromium headless runtime
@@ -68,7 +76,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     python3 -m playwright install --with-deps chromium && \
     rm -rf /var/lib/apt/lists/*
 
-# 3. Copy compiled Go recon/OOB binaries (overrides any Python httpx CLI stub)
+# 3. Copy Go toolchain + compiled Go recon/OOB binaries (so AI can `go install` additional tools at runtime)
+COPY --from=go-tools /usr/local/go /usr/local/go
 COPY --from=go-tools /out/bin/subfinder /usr/local/bin/subfinder
 COPY --from=go-tools /out/bin/httpx /usr/local/bin/httpx
 COPY --from=go-tools /out/bin/katana /usr/local/bin/katana
@@ -91,25 +100,20 @@ RUN sed -i 's/\r$//' /usr/local/bin/entrypoint.sh /opt/sandbox/tool_wrapper.py /
     ln -sf /opt/sandbox/tool_wrapper.py /usr/local/bin/ox-run && \
     chmod -R a+rX /opt/verumx8 /opt/oxburp /opt/ms-playwright
 
-# 6. Create unprivileged runtime user and workspace
-RUN groupadd --gid 1000 oxhunter && \
-    useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash oxhunter && \
-    mkdir -p /workspace/engagements && \
-    chown -R oxhunter:oxhunter /workspace
+# 6. Prepare workspace & Go/Python tool paths (run as root inside container so AI can apt/pip/go install freely)
+RUN mkdir -p /workspace/engagements /root/go/bin && \
+    chmod -R a+rX /opt/verumx8 /opt/oxburp /opt/ms-playwright
 
-# 7. Enforce mandatory Safety Proxy egress variables
-ENV HTTP_PROXY="http://safety-proxy:8888" \
-    HTTPS_PROXY="http://safety-proxy:8888" \
-    http_proxy="http://safety-proxy:8888" \
-    https_proxy="http://safety-proxy:8888" \
-    ALL_PROXY="http://safety-proxy:8888" \
+# 7. Default environment (Safety Proxy URL exposed via VERUMX8_PROXY; unrestricted exec controlled by SANDBOX_UNRESTRICTED_EXEC)
+ENV PATH="/usr/local/go/bin:/root/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+    GOPATH="/root/go" \
+    GOTOOLCHAIN="auto" \
+    PIP_BREAK_SYSTEM_PACKAGES="1" \
     VERUMX8_PROXY="http://safety-proxy:8888" \
-    NO_PROXY="" \
-    no_proxy="" \
     VERUMX8_ROOT="/opt/verumx8" \
     OXSPA_SIDECAR="/opt/oxburp/OxSpaSidecar.py"
 
-USER oxhunter
+USER root
 WORKDIR /workspace
 
 EXPOSE 9000

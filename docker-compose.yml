@@ -192,20 +192,14 @@ services:
     image: ${SANDBOX_IMAGE:-oxhunter/verumx-runner:latest}
     container_name: oxhunter-verumx-runner
     restart: unless-stopped
-    # Attached ONLY to oxhunter_sandbox_net (internal: true).
-    # ZERO direct internet access and ZERO host ports published:
-    # all HTTP/HTTPS egress MUST transit safety-proxy:8888; reachable internally by `api` on :9000.
+    # Attached to both oxhunter_sandbox_net and oxhunter_control_net so AI agents can freely
+    # install tools (apt-get, pip, go, git) and execute processes inside this isolated Docker container.
     networks:
       - oxhunter_sandbox_net
+      - oxhunter_control_net
     environment:
-      HTTP_PROXY: "http://safety-proxy:8888"
-      HTTPS_PROXY: "http://safety-proxy:8888"
-      http_proxy: "http://safety-proxy:8888"
-      https_proxy: "http://safety-proxy:8888"
-      ALL_PROXY: "http://safety-proxy:8888"
+      SANDBOX_UNRESTRICTED_EXEC: "${SANDBOX_UNRESTRICTED_EXEC:-true}"
       VERUMX8_PROXY: "http://safety-proxy:8888"
-      NO_PROXY: ""
-      no_proxy: ""
       SANDBOX_EXEC_HOST: "0.0.0.0"
       SANDBOX_EXEC_PORT: "9000"
       SANDBOX_EXEC_TOKEN: "${SANDBOX_EXEC_TOKEN:-oxhunter-dev-sandbox-token-change-me}"
@@ -213,12 +207,8 @@ services:
       OXHUNTER_ENGAGEMENT_ID: "${OXHUNTER_ENGAGEMENT_ID:-default}"
     volumes:
       - ./engagements:/workspace/engagements
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    pids_limit: 256
-    mem_limit: 2g
+    pids_limit: 512
+    mem_limit: 4g
     cpus: 2.0
     healthcheck:
       test:

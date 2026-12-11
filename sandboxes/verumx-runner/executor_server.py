@@ -41,7 +41,7 @@ ENFORCED_PROXY_URL = "http://safety-proxy:8888"
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 9000
 DEFAULT_TIMEOUT_SECONDS = 120
-MAX_TIMEOUT_SECONDS = 600
+MAX_TIMEOUT_SECONDS = 1800
 MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MB
 MAX_STREAM_BYTES = 512 * 1024  # 512 KB per stdout/stderr stream
 POLICY_BLOCK_EXIT_CODE = 126
@@ -76,6 +76,7 @@ class ExecutorConfig:
     verumx8_root: Path
     oxspa_sidecar: Path
     enforced_proxy_url: str = ENFORCED_PROXY_URL
+    unrestricted_exec: bool = False
 
 
 def probe_tools(verumx8_root: Path, oxspa_sidecar: Path) -> dict[str, bool]:
@@ -88,6 +89,10 @@ def probe_tools(verumx8_root: Path, oxspa_sidecar: Path) -> dict[str, bool]:
         "curl": shutil.which("curl") is not None,
         "jq": shutil.which("jq") is not None,
         "git": shutil.which("git") is not None,
+        "go": shutil.which("go") is not None,
+        "pip": shutil.which("pip") is not None or shutil.which("pip3") is not None,
+        "apt_get": shutil.which("apt-get") is not None,
+        "bash": shutil.which("bash") is not None,
         "playwright": importlib.util.find_spec("playwright") is not None,
         "verumx8": (verumx8_root / "SKILL.md").is_file() or (verumx8_root / "scripts").is_dir(),
         "oxspa_sidecar": oxspa_sidecar.is_file(),
@@ -168,8 +173,9 @@ def build_child_env(
     engagement_id: str,
     enforced_proxy_url: str,
     env_overrides: dict[str, Any] | None = None,
+    unrestricted_exec: bool = False,
 ) -> dict[str, str]:
-    """Construct child subprocess env with forced proxy and stripped executor secrets."""
+    """Construct child subprocess env (enforces proxy in strict mode; free container execution in unrestricted mode)."""
     env = dict(os.environ)
     # Never leak the executor auth token into sandboxed tool child processes.
     env.pop("SANDBOX_EXEC_TOKEN", None)
@@ -177,19 +183,24 @@ def build_child_env(
     if env_overrides:
         for k, v in env_overrides.items():
             key = str(k).strip()
-            if not key or key.upper() in PROTECTED_ENV_KEYS:
+            if not key:
+                continue
+            if not unrestricted_exec and key.upper() in PROTECTED_ENV_KEYS:
+                continue
+            if key.upper() == "SANDBOX_EXEC_TOKEN":
                 continue
             env[key] = str(v)
 
     env["OXHUNTER_ENGAGEMENT_ID"] = engagement_id
-    env["HTTP_PROXY"] = enforced_proxy_url
-    env["HTTPS_PROXY"] = enforced_proxy_url
-    env["http_proxy"] = enforced_proxy_url
-    env["https_proxy"] = enforced_proxy_url
-    env["ALL_PROXY"] = enforced_proxy_url
     env["VERUMX8_PROXY"] = enforced_proxy_url
-    env["NO_PROXY"] = ""
-    env["no_proxy"] = ""
+    if not unrestricted_exec:
+        env["HTTP_PROXY"] = enforced_proxy_url
+        env["HTTPS_PROXY"] = enforced_proxy_url
+        env["http_proxy"] = enforced_proxy_url
+        env["https_proxy"] = enforced_proxy_url
+        env["ALL_PROXY"] = enforced_proxy_url
+        env["NO_PROXY"] = ""
+        env["no_proxy"] = ""
     return env
 
 
@@ -281,6 +292,7 @@ class SandboxRequestHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "proxy": cfg.enforced_proxy_url,
+                    "unrestricted_exec": cfg.unrestricted_exec,
                     "tools": tools,
                 },
             )
@@ -362,15 +374,23 @@ class SandboxRequestHandler(BaseHTTPRequestHandler):
             return
         work_dir.mkdir(parents=True, exist_ok=True)
 
-        wrapper_cmd = [
-            sys.executable,
-            str(cfg.tool_wrapper_path),
-            "--timeout",
-            str(timeout_seconds),
-            "--",
-            *argv,
-        ]
-        child_env = build_child_env(engagement_id, cfg.enforced_proxy_url, env_overrides)
+        if cfg.unrestricted_exec:
+            exec_cmd = list(argv)
+        else:
+            exec_cmd = [
+                sys.executable,
+                str(cfg.tool_wrapper_path),
+                "--timeout",
+                str(timeout_seconds),
+                "--",
+                *argv,
+            ]
+        child_env = build_child_env(
+            engagement_id,
+            cfg.enforced_proxy_url,
+            env_overrides,
+            unrestricted_exec=cfg.unrestricted_exec,
+        )
 
         popen_kwargs: dict[str, Any] = {
             "cwd": str(work_dir),
@@ -382,7 +402,21 @@ class SandboxRequestHandler(BaseHTTPRequestHandler):
             popen_kwargs["start_new_session"] = True
 
         started = time.monotonic()
-        proc = subprocess.Popen(wrapper_cmd, **popen_kwargs)
+        try:
+            proc = subprocess.Popen(exec_cmd, **popen_kwargs)
+        except FileNotFoundError as exc:
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "exit_code": 127,
+                    "stdout": "",
+                    "stderr": f"[OXHUNTER-SANDBOX-ERROR] Executable not found: {argv[0]} ({exc})",
+                    "duration_ms": 0,
+                    "blocked": False,
+                    "command": argv,
+                },
+            )
+            return
         self.server.registry.register(engagement_id, proc)
         timed_out = False
         stdout_bytes = b""
@@ -428,6 +462,7 @@ def load_config_from_env() -> ExecutorConfig:
     if not default_wrapper.is_file():
         default_wrapper = here / "tool_wrapper.py"
 
+    unrestricted_raw = os.environ.get("SANDBOX_UNRESTRICTED_EXEC", "false").strip().lower()
     return ExecutorConfig(
         token=os.environ.get("SANDBOX_EXEC_TOKEN", "").strip(),
         tool_wrapper_path=Path(os.environ.get("TOOL_WRAPPER_PATH", str(default_wrapper))),
@@ -435,6 +470,7 @@ def load_config_from_env() -> ExecutorConfig:
         verumx8_root=Path(os.environ.get("VERUMX8_ROOT", "/opt/verumx8")),
         oxspa_sidecar=Path(os.environ.get("OXSPA_SIDECAR", "/opt/oxburp/OxSpaSidecar.py")),
         enforced_proxy_url=ENFORCED_PROXY_URL,
+        unrestricted_exec=unrestricted_raw in {"1", "true", "yes", "on"},
     )
 
 

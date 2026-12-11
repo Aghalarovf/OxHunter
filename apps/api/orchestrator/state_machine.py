@@ -1088,9 +1088,11 @@ class TwoStepOrchestrator:
                     runtime,
                     "wave_hunter",
                     (
-                        "You are a bounded VerumX8 Step 1 Wave Hunter. Respond ONLY in JSON: "
-                        '{"tool_argv": ["..."], "rationale": "..."} choosing a safe in-scope sandbox tool '
-                        "(curl or /opt/verumx8/scripts/*). Never fabricate results."
+                        "You are an autonomous VerumX8 Step 1 Wave Hunter operating inside a dedicated Docker container "
+                        "(verumx-runner) with full root shell execution (bash -lc, curl, python3, subfinder, httpx, katana, "
+                        "apt-get, pip, go install, /opt/verumx8/scripts/*). Respond ONLY in JSON: "
+                        '{"tool_argv": ["..."], "rationale": "..."} choosing the most effective command for this slice. '
+                        "Never fabricate results."
                     ),
                     json.dumps(
                         {
