@@ -1220,6 +1220,10 @@ class TwoStepOrchestrator:
         if any(path_only.endswith(ext) for ext in static_exts):
             return None
 
+        # Ignore static asset subdirectories (/resources/, /static/, /assets/) unless it is a security-relevant .js file
+        if path_only.startswith(("/resources/", "/static/", "/assets/")) and not path_only.endswith(".js"):
+            return None
+
         # Client-side JS: only keep security-relevant JS files (DOM sinks, auth, search, params, api)
         if path_only.endswith(".js"):
             js_interesting = any(
@@ -1450,7 +1454,7 @@ class TwoStepOrchestrator:
                             "verification checks for the assigned audit category (input reflection/validation, parameter "
                             "handling, auth/session controls, access control, CORS/header misconfigurations, or DOM sinks).\n"
                             "- NEVER fabricate findings. Only report a vulnerability when real stdout/stderr proves it.\n"
-                            "Respond ONLY in strict JSON:\n"
+                            "Respond ONLY in strict compact JSON (keep tool_argv short, under 250 chars):\n"
                             'If running a check (not final turn): {"action": "run_tool", "tool_argv": ["..."], "rationale": "..."}\n'
                             'If concluding: {"action": "conclude", "has_candidate": true|false, "summary": "...", '
                             '"candidate": {"title": "...", "vulnerability_class": "...", "cwe_id": "CWE-...", '
@@ -1482,51 +1486,60 @@ class TwoStepOrchestrator:
                     last_provider = step_res["provider"]
                     last_model = step_res["model_name"]
                     step_json = step_res.get("parsed") or {}
-                    action = str(step_json.get("action") or ("conclude" if is_final_turn else "run_tool")).lower()
-
-                    if action == "conclude" and turn > 1:
+                    raw_action = str(step_json.get("action") or "").lower()
+                    # Only conclude early if the model explicitly returned a valid parsed conclude JSON
+                    if raw_action == "conclude" and turn > 1:
                         has_candidate = bool(step_json.get("has_candidate")) and not bool(last_tool_out.get("blocked"))
                         cand_obj = step_json.get("candidate") if isinstance(step_json.get("candidate"), dict) else None
-                        summary = str(step_json.get("summary") or step_res.get("content", ""))[:500]
+                        summary = str(step_json.get("summary") or "")[:500]
                         break
 
                     tool_argv = step_json.get("tool_argv")
+                    if isinstance(tool_argv, str) and tool_argv.strip():
+                        tool_argv = ["bash", "-lc", tool_argv.strip()]
+                    elif isinstance(step_json.get("command"), str) and step_json["command"].strip():
+                        tool_argv = ["bash", "-lc", step_json["command"].strip()]
                     if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
-                        tool_argv = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
-                    last_tool_argv = tool_argv
+                        if is_final_turn and turn_history:
+                            # Skip redundant fallback curl on final turn if we already have turn_history to evaluate
+                            tool_argv = []
+                        else:
+                            tool_argv = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
 
-                    tool_out = await self._run_sandbox_tool(
-                        runtime,
-                        engagement_slug,
-                        "wave_hunter",
-                        tool_argv,
-                        timeout_seconds=60,
-                        env_overrides=actor_env,
-                    )
-                    last_tool_out = tool_out
-                    raw_stdout = str(tool_out.get("stdout", ""))
-                    cur_profile = extract_http_surface_profile(raw_stdout, full_endpoint)
-                    update_surface_memory(workspace_path, full_endpoint, profile=cur_profile)
-                    diff_verdict: Optional[Dict[str, Any]] = None
-                    if baseline_profile is None and cur_profile.get("status_code"):
-                        baseline_profile = cur_profile
-                    elif baseline_profile is not None and cur_profile.get("status_code"):
-                        diff_verdict = compute_differential_verdict(baseline_profile, cur_profile)
+                    if tool_argv:
+                        last_tool_argv = tool_argv
+                        tool_out = await self._run_sandbox_tool(
+                            runtime,
+                            engagement_slug,
+                            "wave_hunter",
+                            tool_argv,
+                            timeout_seconds=60,
+                            env_overrides=actor_env,
+                        )
+                        last_tool_out = tool_out
+                        raw_stdout = str(tool_out.get("stdout", ""))
+                        cur_profile = extract_http_surface_profile(raw_stdout, full_endpoint)
+                        update_surface_memory(workspace_path, full_endpoint, profile=cur_profile)
+                        diff_verdict: Optional[Dict[str, Any]] = None
+                        if baseline_profile is None and cur_profile.get("status_code"):
+                            baseline_profile = cur_profile
+                        elif baseline_profile is not None and cur_profile.get("status_code"):
+                            diff_verdict = compute_differential_verdict(baseline_profile, cur_profile)
 
-                    public_prof = {k: v for k, v in cur_profile.items() if not k.startswith("_")}
-                    turn_history.append(
-                        {
-                            "turn": turn,
-                            "rationale": str(step_json.get("rationale") or "")[:300],
-                            "command": tool_argv,
-                            "exit_code": tool_out.get("exit_code"),
-                            "blocked": tool_out.get("blocked", False),
-                            "surface_profile": public_prof,
-                            "baseline_diff": diff_verdict,
-                            "stdout": raw_stdout[:2500],
-                            "stderr": str(tool_out.get("stderr", ""))[:800],
-                        }
-                    )
+                        public_prof = {k: v for k, v in cur_profile.items() if not k.startswith("_")}
+                        turn_history.append(
+                            {
+                                "turn": turn,
+                                "rationale": str(step_json.get("rationale") or "")[:300],
+                                "command": tool_argv,
+                                "exit_code": tool_out.get("exit_code"),
+                                "blocked": tool_out.get("blocked", False),
+                                "surface_profile": public_prof,
+                                "baseline_diff": diff_verdict,
+                                "stdout": raw_stdout[:3000],
+                                "stderr": str(tool_out.get("stderr", ""))[:800],
+                            }
+                        )
 
                     if is_final_turn:
                         eval_res = await self._invoke_stage_llm(
@@ -1705,6 +1718,26 @@ class TwoStepOrchestrator:
             if isinstance(ep, dict)
         ]
 
+        # Load Wave 1 summaries so autonomous-pentester immediately sees every lead (e.g. verbatim reflection, forms, APIs)
+        wave1_leads: List[Dict[str, str]] = []
+        async with db_manager.session() as db:
+            w_rows = (
+                await db.execute(
+                    select(WaveJob)
+                    .where(WaveJob.run_id == runtime.run_id, WaveJob.wave_number == 1)
+                    .order_by(WaveJob.created_at.asc())
+                )
+            ).scalars().all()
+            for wr in w_rows[:16]:
+                if wr.summary:
+                    wave1_leads.append(
+                        {
+                            "path": wr.target_path,
+                            "kind": wr.hunt_kind,
+                            "summary": str(wr.summary)[:260],
+                        }
+                    )
+
         for turn in range(1, max_turns + 1):
             await self._check_control(runtime, step_delay)
             is_final = turn == max_turns
@@ -1715,15 +1748,14 @@ class TwoStepOrchestrator:
                 (
                     "You are an autonomous senior security researcher running in FREE-FORM mode after the structured "
                     "VerumX8 skill phase has completed. You have full shell access inside the dedicated Docker container "
-                    "(verumx-runner: bash, python3, curl, httpx, katana, subfinder, apt-get, pip, go install).\n"
+                    "(verumx-runner: bash, python3, curl, httpx, katana, subfinder, /opt/sandbox/dom_inspector.py).\n"
                     "Think independently like a real pentester auditing an authorized scope:\n"
-                    "- Review the full target surface, uncover deeper attack paths missed by structured waves, "
-                    "inspect application logic, API parameters, authentication/session behavior, client-side JS sinks, "
-                    "and configuration/header weaknesses.\n"
-                    "- You may run any command or Python script in the container to investigate and verify hypotheses.\n"
+                    "- Review wave1_leads and surface_memory first — follow up on promising leads (such as reflected "
+                    "parameters, forms, JS sinks, auth flows, or API routes) with focused verification checks.\n"
+                    "- Keep tool_argv short and concise (under 250 chars) so JSON output is never truncated.\n"
                     "- NEVER fabricate findings. Only report a candidate when concrete proof exists in real tool output.\n"
-                    "Respond ONLY in strict JSON using ONE of these actions:\n"
-                    '1) {"action": "run_tool", "tool_argv": ["bash", "-lc", "..."], "rationale": "..."}\n'
+                    "Respond ONLY in strict compact JSON using ONE of these actions:\n"
+                    '1) {"action": "run_tool", "tool_argv": ["curl", "-i", "-sS", "..."], "rationale": "..."}\n'
                     '2) {"action": "report_candidate", "summary": "...", "continue": true|false, '
                     '"candidate": {"title": "...", "vulnerability_class": "...", "cwe_id": "CWE-...", '
                     '"severity": "critical|high|medium|low", "cvss_score": 7.5, "endpoint": "...", '
@@ -1738,14 +1770,15 @@ class TwoStepOrchestrator:
                         "is_final_turn": is_final,
                         "target_url": safe_base,
                         "in_scope": in_scope,
-                        "discovered_endpoints": endpoint_sample,
+                        "discovered_endpoints": endpoint_sample[:25],
+                        "wave1_leads": wave1_leads,
                         "surface_memory": load_compact_surface_memory(workspace_path),
                         "dom_inspector_script": "/opt/sandbox/dom_inspector.py",
                         "oob_interactsh_available": bool(tools.get("interactsh_client")),
                         "prior_candidate_count": len(prior_candidates) + len(new_candidates),
                         "available_tools": tools,
                         "active_objective": runtime.active_objective,
-                        "recent_turns": history[-4:],
+                        "recent_turns": history[-3:],
                     }
                 ),
                 stage_configs,
@@ -1756,7 +1789,7 @@ class TwoStepOrchestrator:
             last_provider = res["provider"]
             last_model = res["model_name"]
             parsed = res.get("parsed") or {}
-            action = str(parsed.get("action") or ("finish" if is_final else "run_tool")).lower()
+            action = str(parsed.get("action") or "").lower()
 
             if action == "report_candidate" and isinstance(parsed.get("candidate"), dict) and last_tool_out:
                 cand_obj = parsed["candidate"]
@@ -1793,14 +1826,25 @@ class TwoStepOrchestrator:
                     break
                 continue
 
-            if action == "finish" or (is_final and action != "run_tool"):
+            if action == "finish":
                 final_summary = str(parsed.get("summary") or res.get("content", ""))[:500]
                 break
 
             tool_argv = parsed.get("tool_argv")
+            if isinstance(tool_argv, str) and tool_argv.strip():
+                tool_argv = ["bash", "-lc", tool_argv.strip()]
+            elif isinstance(parsed.get("command"), str) and parsed["command"].strip():
+                tool_argv = ["bash", "-lc", parsed["command"].strip()]
             if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
-                final_summary = str(parsed.get("summary") or "Autonomous deep audit completed.")[:500]
-                break
+                if is_final:
+                    final_summary = str(parsed.get("summary") or res.get("content", ""))[:500]
+                    break
+                # Do NOT abort on Turn 1 if JSON parse failed — run a real surface inspection step and continue
+                tool_argv = (
+                    ["python3", "/opt/sandbox/dom_inspector.py", "--url", safe_base]
+                    if turn == 1 and (tools.get("dom_inspector") or tools.get("playwright"))
+                    else ["curl", "-i", "-sS", "-m", "15", safe_base]
+                )
 
             last_tool_argv = tool_argv
             tool_out = await self._run_sandbox_tool(
