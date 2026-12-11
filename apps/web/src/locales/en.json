@@ -176,7 +176,10 @@
     "encryptedSessionBadge": "TLS 1.3 + JWT Session + AES-GCM Vault Isolated",
     "errorInvalidCredentials": "Invalid email or password.",
     "errorApiUnreachable": "Cannot reach OxHunter API server. Verify the backend container is running.",
-    "errorRequiredFields": "Email and passphrase are required."
+    "errorRequiredFields": "Email and passphrase are required.",
+    "showPassword": "Show passphrase",
+    "hidePassword": "Hide passphrase",
+    "trustStrip": "Trusted by security teams running authorized engagements"
   },
   "dashboard": {
     "pageTitle": "Command Center",

@@ -42,14 +42,34 @@ const config: Config = {
           "0%": { transform: "rotate(0deg)" },
           "100%": { transform: "rotate(360deg)" },
         },
+        radarSweepReverse: {
+          "0%": { transform: "rotate(360deg)" },
+          "100%": { transform: "rotate(0deg)" },
+        },
         pulseSoft: {
           "0%, 100%": { opacity: "0.45" },
           "50%": { opacity: "1" },
         },
+        fadeUp: {
+          "0%": { opacity: "0", transform: "translateY(14px)" },
+          "100%": { opacity: "1", transform: "translateY(0)" },
+        },
+        floatSlow: {
+          "0%, 100%": { transform: "translateY(0px)" },
+          "50%": { transform: "translateY(-8px)" },
+        },
+        borderFlow: {
+          "0%": { backgroundPosition: "0% 50%" },
+          "100%": { backgroundPosition: "200% 50%" },
+        },
       },
       animation: {
         "radar-sweep": "radarSweep 9s linear infinite",
+        "radar-sweep-reverse": "radarSweepReverse 16s linear infinite",
         "pulse-soft": "pulseSoft 2.6s ease-in-out infinite",
+        "fade-up": "fadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) both",
+        "float-slow": "floatSlow 6s ease-in-out infinite",
+        "border-flow": "borderFlow 6s linear infinite",
       },
     },
   },

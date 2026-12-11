@@ -62,11 +62,17 @@ Operator / Dashboard (Next.js :3000) <──REST/WS──> Control Plane & Orche
 
 ### 1. Configure Environment
 
+First startup automatically creates `.env` from `.env.example` with fresh random secrets. Start the stack using the launcher for your platform:
+
 ```bash
-cp .env.example .env
+# Linux / macOS / VPS
+bash ./compose.sh up -d --build
+
+# Windows PowerShell
+.\compose.ps1 up -d --build
 ```
 
-Edit `.env` to set strong values for `JWT_SECRET_KEY`, `VAULT_MASTER_KEY`, and `POSTGRES_PASSWORD`. LLM API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, or local `OLLAMA_BASE_URL`) can be configured either in `.env` or encrypted at rest via the **Settings -> Vault** dashboard.
+The launcher does not overwrite an existing `.env`. Edit it to customize `HOST_IP`, ports, `DEV_ADMIN_PASSWORD`, or `POSTGRES_PASSWORD`. LLM API keys (`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENAI_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, or local `OLLAMA_BASE_URL`) can be configured either in `.env` or encrypted at rest via the **Settings -> Vault** dashboard. The standard `docker compose` command does not create `.env`; use the launcher whenever the file may be missing.
 
 #### Flexible Network Binding, Ports & Admin Password Sync (`.env`)
 
