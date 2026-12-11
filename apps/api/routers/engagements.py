@@ -380,6 +380,31 @@ async def start_engagement(
     }
 
 
+@router.post("/{engagement_id}/rerun")
+async def rerun_engagement(
+    engagement_id: str,
+    auto_execute: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    """Resume a FAILED/KILLED/COMPLETED engagement from its last saved phase checkpoint."""
+    eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    await safety_proxy_client.sync_policy(eng)
+    run = await orchestrator.rerun_from_checkpoint(
+        engagement_id=eng.id,
+        organization_id=current_user.organization_id,
+        auto_execute=auto_execute,
+    )
+    return {
+        "ok": True,
+        "engagement_id": eng.id,
+        "run_id": run.id,
+        "state": run.state,
+        "step_mode": run.step_mode,
+        "resumed_from": run.state,
+    }
+
+
 @router.post("/{engagement_id}/pause")
 async def pause_engagement(
     engagement_id: str,

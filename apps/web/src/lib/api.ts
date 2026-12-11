@@ -1088,6 +1088,15 @@ export async function controlEngagementAction(
   await apiFetch(`/engagements/${id}/${action}`, { method: "POST" });
 }
 
+export async function rerunEngagement(
+  id: string
+): Promise<{ resumed_from: string; state: OrchestratorState }> {
+  return apiFetch<{ resumed_from: string; state: OrchestratorState }>(
+    `/engagements/${id}/rerun`,
+    { method: "POST" }
+  );
+}
+
 export async function switchEngagementStep(id: string, step: 1 | 2): Promise<void> {
   await apiFetch(`/engagements/${id}/step-switch`, {
     method: "POST",

@@ -172,6 +172,7 @@ class RunRuntime:
     run_id: str
     state: OrchestratorState = OrchestratorState.SCOPE_COMPILE
     resume_state: OrchestratorState = OrchestratorState.STEP1_WAVE_HUNT
+    resume_from: OrchestratorState = OrchestratorState.SCOPE_COMPILE
     step_mode: str = "STEP_1"
     max_parallel_hunters: int = 3
     active_objective: str = ""
@@ -234,6 +235,7 @@ class TwoStepOrchestrator:
         organization_id: str,
         auto_execute: bool = True,
         step_delay_seconds: float = 0.0,
+        resume_from: Optional[OrchestratorState] = None,
     ) -> Run:
         existing = self._runtimes.get(engagement_id)
         if existing and existing.task and not existing.task.done() and not existing.killed:
@@ -242,6 +244,7 @@ class TwoStepOrchestrator:
                 if run:
                     return run
 
+        initial_state = resume_from or OrchestratorState.SCOPE_COMPILE
         async with db_manager.session() as db:
             engagement = await db.get(Engagement, engagement_id)
             if not engagement or engagement.organization_id != organization_id:
@@ -250,21 +253,29 @@ class TwoStepOrchestrator:
             run = Run(
                 organization_id=organization_id,
                 engagement_id=engagement_id,
-                state=OrchestratorState.SCOPE_COMPILE.value,
+                state=initial_state.value,
                 step_mode=engagement.current_step or "STEP_1",
                 max_parallel_hunters=max(1, engagement.max_parallel_hunters),
                 active_objective=engagement.custom_objective or "",
             )
             db.add(run)
-            engagement.status = OrchestratorState.SCOPE_COMPILE.value
+            engagement.status = initial_state.value
             db.add(
                 AuditLog(
                     organization_id=organization_id,
                     engagement_id=engagement_id,
-                    action="orchestrator.start",
+                    action="orchestrator.rerun" if resume_from else "orchestrator.start",
                     severity="info",
-                    message=f"Started Two-Step Orchestrator run {run.id}",
-                    details={"run_id": run.id, "max_parallel_hunters": run.max_parallel_hunters},
+                    message=(
+                        f"Resumed Two-Step Orchestrator run {run.id} from checkpoint {initial_state.value}"
+                        if resume_from
+                        else f"Started Two-Step Orchestrator run {run.id}"
+                    ),
+                    details={
+                        "run_id": run.id,
+                        "max_parallel_hunters": run.max_parallel_hunters,
+                        "resume_from": initial_state.value,
+                    },
                 )
             )
             await db.commit()
@@ -274,7 +285,8 @@ class TwoStepOrchestrator:
             engagement_id=engagement_id,
             organization_id=organization_id,
             run_id=run.id,
-            state=OrchestratorState.SCOPE_COMPILE,
+            state=initial_state,
+            resume_from=initial_state,
             step_mode=run.step_mode,
             max_parallel_hunters=run.max_parallel_hunters,
             active_objective=run.active_objective,
@@ -284,7 +296,16 @@ class TwoStepOrchestrator:
         await self.bus.publish(
             engagement_id,
             "state_transition",
-            {"from": None, "to": OrchestratorState.SCOPE_COMPILE.value, "step_mode": runtime.step_mode},
+            {
+                "from": None,
+                "to": initial_state.value,
+                "step_mode": runtime.step_mode,
+                "reason": (
+                    f"Re-running from checkpoint phase {initial_state.value}"
+                    if resume_from
+                    else "Engagement started"
+                ),
+            },
             run_id=run.id,
         )
         await sync_live_state_async(organization_id, engagement_id)
@@ -294,6 +315,81 @@ class TwoStepOrchestrator:
                 self._execute_pipeline(runtime, step_delay_seconds=step_delay_seconds)
             )
         return run
+
+    @staticmethod
+    def _checkpoint_path(workspace_path: str) -> Optional[Path]:
+        if not workspace_path:
+            return None
+        return Path(workspace_path) / "checkpoint.json"
+
+    def _save_checkpoint(
+        self,
+        workspace_path: str,
+        phase: OrchestratorState,
+        discovered_endpoints: Optional[List[Dict[str, str]]] = None,
+        candidates: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        cp_path = self._checkpoint_path(workspace_path)
+        if cp_path is None:
+            return
+        try:
+            existing: Dict[str, Any] = {}
+            if cp_path.exists():
+                existing = json.loads(cp_path.read_text(encoding="utf-8"))
+            existing["phase"] = phase.value
+            existing["updated_at"] = datetime.now(timezone.utc).isoformat()
+            if discovered_endpoints is not None:
+                existing["discovered_endpoints"] = discovered_endpoints
+            if candidates is not None:
+                existing["candidates"] = candidates
+            cp_path.parent.mkdir(parents=True, exist_ok=True)
+            cp_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_checkpoint(self, workspace_path: str) -> Dict[str, Any]:
+        cp_path = self._checkpoint_path(workspace_path)
+        if cp_path is None or not cp_path.exists():
+            return {}
+        try:
+            data = json.loads(cp_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    async def rerun_from_checkpoint(
+        self,
+        engagement_id: str,
+        organization_id: str,
+        auto_execute: bool = True,
+        step_delay_seconds: float = 0.0,
+    ) -> Run:
+        """Resume a FAILED/KILLED/COMPLETED engagement from its last saved phase checkpoint."""
+        resume_phase = OrchestratorState.SCOPE_COMPILE
+        async with db_manager.session() as db:
+            eng = await db.get(Engagement, engagement_id)
+            if not eng or eng.organization_id != organization_id:
+                raise ValueError("Engagement not found")
+            cp = self._load_checkpoint(eng.workspace_path)
+            saved_phase = str(cp.get("phase") or "")
+            valid_resume_phases = {
+                OrchestratorState.SCOPE_COMPILE.value,
+                OrchestratorState.STEP1_RECON.value,
+                OrchestratorState.STEP1_AUTH_MAP.value,
+                OrchestratorState.STEP1_WAVE_HUNT.value,
+                OrchestratorState.STEP2_REPLAY_VERIFY.value,
+                OrchestratorState.STEP2_CRITIC_GATE.value,
+                OrchestratorState.REPORTING.value,
+            }
+            if saved_phase in valid_resume_phases:
+                resume_phase = OrchestratorState(saved_phase)
+        return await self.start_run(
+            engagement_id=engagement_id,
+            organization_id=organization_id,
+            auto_execute=auto_execute,
+            step_delay_seconds=step_delay_seconds,
+            resume_from=resume_phase,
+        )
 
     async def _transition(
         self, runtime: RunRuntime, target: OrchestratorState, reason: str = ""
@@ -638,6 +734,11 @@ class TwoStepOrchestrator:
     ) -> None:
         try:
             stage_configs = await self._load_stage_configs(runtime.engagement_id)
+            # In Single-Model mode or OpenRouter runs, cap parallel hunters to <= 2 so stages execute step-by-step
+            unique_models = {(c.provider, c.model_name) for c in stage_configs.values()}
+            uses_openrouter = any(c.provider == "openrouter" for c in stage_configs.values())
+            if len(unique_models) <= 1 or uses_openrouter:
+                runtime.max_parallel_hunters = min(runtime.max_parallel_hunters, 2)
 
             async with db_manager.session() as db:
                 eng = await db.get(Engagement, runtime.engagement_id)
@@ -649,7 +750,21 @@ class TwoStepOrchestrator:
                 eng_accounts = list(eng.authorized_test_accounts or [])
                 eng_workspace = eng.workspace_path
 
-            # 1. SCOPE_COMPILE: push policy to Safety Proxy & verify sandbox executor health
+            phase_order = [
+                OrchestratorState.SCOPE_COMPILE,
+                OrchestratorState.STEP1_RECON,
+                OrchestratorState.STEP1_AUTH_MAP,
+                OrchestratorState.STEP1_WAVE_HUNT,
+                OrchestratorState.STEP2_REPLAY_VERIFY,
+                OrchestratorState.STEP2_CRITIC_GATE,
+                OrchestratorState.REPORTING,
+            ]
+            start_idx = phase_order.index(runtime.resume_from) if runtime.resume_from in phase_order else 0
+            cp_data = self._load_checkpoint(eng_workspace) if start_idx > 0 else {}
+            discovered_endpoints: List[Dict[str, str]] = list(cp_data.get("discovered_endpoints") or [])
+            candidates: List[Dict[str, Any]] = list(cp_data.get("candidates") or [])
+
+            # Always push policy & verify sandbox health before resuming any phase
             await self._check_control(runtime, step_delay_seconds)
             async with db_manager.session() as db:
                 eng_live = await db.get(Engagement, runtime.engagement_id)
@@ -664,90 +779,133 @@ class TwoStepOrchestrator:
                 )
             available_tools: Dict[str, Any] = sb_health.get("tools") or {}
 
-            await self._invoke_stage_llm(
-                runtime,
-                "coordinator",
-                "Compile engagement scope, safety guardrails, and Step 1 reconnaissance plan. Respond in concise JSON.",
-                json.dumps(
-                    {
-                        "engagement_id": runtime.engagement_id,
-                        "target_url": eng_target_url,
-                        "in_scope": eng_in_scope,
-                        "authorized_test_accounts": eng_accounts,
-                        "available_sandbox_tools": available_tools,
-                    }
-                ),
-                stage_configs,
-            )
+            # 1. SCOPE_COMPILE
+            if start_idx <= 0:
+                self._save_checkpoint(eng_workspace, OrchestratorState.SCOPE_COMPILE)
+                await self._invoke_stage_llm(
+                    runtime,
+                    "coordinator",
+                    "Compile engagement scope, safety guardrails, and Step 1 reconnaissance plan. Respond in concise JSON.",
+                    json.dumps(
+                        {
+                            "engagement_id": runtime.engagement_id,
+                            "target_url": eng_target_url,
+                            "in_scope": eng_in_scope,
+                            "authorized_test_accounts": eng_accounts,
+                            "available_sandbox_tools": available_tools,
+                        }
+                    ),
+                    stage_configs,
+                )
 
             # 2. STEP1_RECON: execute real recon tools in verumx-runner
-            await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_RECON, "Scope compiled & sandbox healthy")
-            discovered_endpoints = await self._run_real_recon(
-                runtime=runtime,
-                engagement_slug=eng_slug,
-                target_url=eng_target_url,
-                in_scope=eng_in_scope,
-                workspace_path=eng_workspace,
-                tools=available_tools,
-                stage_configs=stage_configs,
-            )
+            if start_idx <= 1:
+                await self._check_control(runtime, step_delay_seconds)
+                if runtime.state != OrchestratorState.STEP1_RECON:
+                    await self._transition(runtime, OrchestratorState.STEP1_RECON, "Scope compiled & sandbox healthy")
+                self._save_checkpoint(eng_workspace, OrchestratorState.STEP1_RECON)
+                discovered_endpoints = await self._run_real_recon(
+                    runtime=runtime,
+                    engagement_slug=eng_slug,
+                    target_url=eng_target_url,
+                    in_scope=eng_in_scope,
+                    workspace_path=eng_workspace,
+                    tools=available_tools,
+                    stage_configs=stage_configs,
+                )
+                self._save_checkpoint(
+                    eng_workspace,
+                    OrchestratorState.STEP1_AUTH_MAP,
+                    discovered_endpoints=discovered_endpoints,
+                )
 
             # 3. STEP1_AUTH_MAP: use real Dual-Actor sessions if synced
-            await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_AUTH_MAP, "Recon surface synced")
             actor_env, actors_present = await self._load_dual_actor_env(runtime.engagement_id)
-            if actors_present and discovered_endpoints and available_tools.get("verumx8"):
-                await self._run_sandbox_tool(
-                    runtime,
-                    eng_slug,
-                    "auth_mapper",
-                    [
-                        "python3",
-                        "/opt/verumx8/scripts/auth-matrix.py",
-                        "--engagement",
-                        eng_slug,
-                    ],
-                    timeout_seconds=90,
-                    env_overrides=actor_env,
+            if start_idx <= 2:
+                await self._check_control(runtime, step_delay_seconds)
+                if runtime.state != OrchestratorState.STEP1_AUTH_MAP:
+                    await self._transition(runtime, OrchestratorState.STEP1_AUTH_MAP, "Recon surface synced")
+                self._save_checkpoint(
+                    eng_workspace,
+                    OrchestratorState.STEP1_AUTH_MAP,
+                    discovered_endpoints=discovered_endpoints,
                 )
-            await self._invoke_stage_llm(
-                runtime,
-                "auth_mapper",
-                "Analyze authorized test accounts and synced Dual-Actor sessions against discovered endpoints. Return JSON.",
-                json.dumps(
-                    {
-                        "authorized_test_accounts": eng_accounts,
-                        "synced_actors": actors_present,
-                        "discovered_endpoint_count": len(discovered_endpoints),
-                        "sample_endpoints": discovered_endpoints[:20],
-                    }
-                ),
-                stage_configs,
-            )
+                if actors_present and discovered_endpoints and available_tools.get("verumx8"):
+                    await self._run_sandbox_tool(
+                        runtime,
+                        eng_slug,
+                        "auth_mapper",
+                        [
+                            "python3",
+                            "/opt/verumx8/scripts/auth-matrix.py",
+                            "--engagement",
+                            eng_slug,
+                        ],
+                        timeout_seconds=90,
+                        env_overrides=actor_env,
+                    )
+                await self._invoke_stage_llm(
+                    runtime,
+                    "auth_mapper",
+                    "Analyze authorized test accounts and synced Dual-Actor sessions against discovered endpoints. Return JSON.",
+                    json.dumps(
+                        {
+                            "authorized_test_accounts": eng_accounts,
+                            "synced_actors": actors_present,
+                            "discovered_endpoint_count": len(discovered_endpoints),
+                            "sample_endpoints": discovered_endpoints[:20],
+                        }
+                    ),
+                    stage_configs,
+                )
+                self._save_checkpoint(
+                    eng_workspace,
+                    OrchestratorState.STEP1_WAVE_HUNT,
+                    discovered_endpoints=discovered_endpoints,
+                )
 
             # 4. STEP1_WAVE_HUNT: parallel wave hunters strictly over REAL discovered routes
-            await self._check_control(runtime, step_delay_seconds)
-            await self._transition(runtime, OrchestratorState.STEP1_WAVE_HUNT, "Auth map ready")
-            candidates = await self._run_parallel_wave(
-                runtime=runtime,
-                engagement_slug=eng_slug,
-                target_url=eng_target_url,
-                workspace_path=eng_workspace,
-                stage_configs=stage_configs,
-                tools=available_tools,
-                actor_env=actor_env,
-                step_delay=step_delay_seconds,
-            )
+            if start_idx <= 3:
+                await self._check_control(runtime, step_delay_seconds)
+                if runtime.state != OrchestratorState.STEP1_WAVE_HUNT:
+                    await self._transition(runtime, OrchestratorState.STEP1_WAVE_HUNT, "Auth map ready")
+                self._save_checkpoint(
+                    eng_workspace,
+                    OrchestratorState.STEP1_WAVE_HUNT,
+                    discovered_endpoints=discovered_endpoints,
+                )
+                candidates = await self._run_parallel_wave(
+                    runtime=runtime,
+                    engagement_slug=eng_slug,
+                    target_url=eng_target_url,
+                    workspace_path=eng_workspace,
+                    stage_configs=stage_configs,
+                    tools=available_tools,
+                    actor_env=actor_env,
+                    step_delay=step_delay_seconds,
+                )
+                self._save_checkpoint(
+                    eng_workspace,
+                    OrchestratorState.STEP2_REPLAY_VERIFY if candidates else OrchestratorState.REPORTING,
+                    discovered_endpoints=discovered_endpoints,
+                    candidates=candidates,
+                )
 
             # 5. STEP2_REPLAY_VERIFY & 6. STEP2_CRITIC_GATE: strictly on real Step 1 candidates
             verified_count = 0
-            if candidates:
+            if candidates and start_idx <= 5:
                 await self._check_control(runtime, step_delay_seconds)
-                await self._transition(
-                    runtime,
+                if runtime.state != OrchestratorState.STEP2_REPLAY_VERIFY:
+                    await self._transition(
+                        runtime,
+                        OrchestratorState.STEP2_REPLAY_VERIFY,
+                        f"{len(candidates)} grounded hypothesis candidate(s) queued for independent replay",
+                    )
+                self._save_checkpoint(
+                    eng_workspace,
                     OrchestratorState.STEP2_REPLAY_VERIFY,
-                    f"{len(candidates)} grounded hypothesis candidate(s) queued for independent replay",
+                    discovered_endpoints=discovered_endpoints,
+                    candidates=candidates,
                 )
                 replayed = await self._run_replay_validation(
                     runtime=runtime,
@@ -760,10 +918,17 @@ class TwoStepOrchestrator:
                 )
 
                 await self._check_control(runtime, step_delay_seconds)
-                await self._transition(
-                    runtime,
+                if runtime.state != OrchestratorState.STEP2_CRITIC_GATE:
+                    await self._transition(
+                        runtime,
+                        OrchestratorState.STEP2_CRITIC_GATE,
+                        f"{len(replayed)} replayed observation(s) ready for Critic gate",
+                    )
+                self._save_checkpoint(
+                    eng_workspace,
                     OrchestratorState.STEP2_CRITIC_GATE,
-                    f"{len(replayed)} replayed observation(s) ready for Critic gate",
+                    discovered_endpoints=discovered_endpoints,
+                    candidates=candidates,
                 )
                 verified_count = await self._run_critic_gate(
                     runtime=runtime,
@@ -773,10 +938,17 @@ class TwoStepOrchestrator:
 
             # 7. REPORTING
             await self._check_control(runtime, step_delay_seconds)
-            await self._transition(
-                runtime,
+            if runtime.state != OrchestratorState.REPORTING:
+                await self._transition(
+                    runtime,
+                    OrchestratorState.REPORTING,
+                    f"{verified_count} verified finding(s) passed Replay + Critic",
+                )
+            self._save_checkpoint(
+                eng_workspace,
                 OrchestratorState.REPORTING,
-                f"{verified_count} verified finding(s) passed Replay + Critic",
+                discovered_endpoints=discovered_endpoints,
+                candidates=candidates,
             )
             if verified_count > 0:
                 await self._invoke_stage_llm(

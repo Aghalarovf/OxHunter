@@ -99,6 +99,7 @@ export default function NewEngagementWizardPage() {
   const handleSwitchOrchestrationMode = (nextMode: "crew" | "single") => {
     setOrchestrationMode(nextMode);
     if (nextMode === "single") {
+      setMaxParallelHunters((prev) => Math.min(prev, 2));
       const effectiveModel = singleCustomMode
         ? singleCustomModel.trim() || singleModel
         : singleModel;
@@ -832,11 +833,16 @@ export default function NewEngagementWizardPage() {
 
                 return (
                   <div className="p-5 rounded-xl bg-obsidian-root border border-obsidian-border space-y-4">
-                    <div className="px-3 py-2 rounded-lg bg-tactical-indigo/12 border border-tactical-indigo/35 text-xs font-mono text-indigo-200">
-                      {t("wizard.singleModelAppliedBanner", {
-                        provider: providerEntry.label,
-                        model: effectiveModel,
-                      })}
+                    <div className="px-3 py-2 rounded-lg bg-tactical-indigo/12 border border-tactical-indigo/35 text-xs font-mono text-indigo-200 space-y-1">
+                      <div>
+                        {t("wizard.singleModelAppliedBanner", {
+                          provider: providerEntry.label,
+                          model: effectiveModel,
+                        })}
+                      </div>
+                      <div className="text-[11px] text-tactical-cyan">
+                        {t("wizard.singleModelConcurrencyNote")}
+                      </div>
                     </div>
 
                     <div className="grid md:grid-cols-12 gap-4">

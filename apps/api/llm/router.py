@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -242,6 +243,16 @@ class HybridLLMRouter:
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self._transport = transport
+        # Cap concurrent OpenRouter requests to 2 max to prevent 402 in_flight_budget_exhausted
+        self._openrouter_sem: Optional[asyncio.Semaphore] = None
+        self._openrouter_sem_loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def _get_openrouter_semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        if self._openrouter_sem is None or self._openrouter_sem_loop is not loop:
+            self._openrouter_sem = asyncio.Semaphore(2)
+            self._openrouter_sem_loop = loop
+        return self._openrouter_sem
 
     def set_transport(self, transport: Optional[TransportCallable]) -> None:
         """Explicit transport hook for unit tests (never populated in production)."""
@@ -358,9 +369,15 @@ class HybridLLMRouter:
                         f"Ollama endpoint '{base_url}' is unreachable or returned an error: {exc}"
                     ) from exc
             else:
-                content, in_tok, out_tok = await self._call_openai_compat(
-                    base_url, api_key, cfg, system_prompt, req.user_prompt
-                )
+                if cfg.provider == "openrouter":
+                    async with self._get_openrouter_semaphore():
+                        content, in_tok, out_tok = await self._call_openrouter_with_retry(
+                            base_url, api_key, cfg, system_prompt, req.user_prompt
+                        )
+                else:
+                    content, in_tok, out_tok = await self._call_openai_compat(
+                        base_url, api_key, cfg, system_prompt, req.user_prompt
+                    )
 
         latency_ms = round((time.perf_counter() - started) * 1000.0, 2)
         total_tok = in_tok + out_tok
@@ -755,6 +772,47 @@ class HybridLLMRouter:
                     int(usage.get("promptTokenCount", 0)),
                     int(usage.get("candidatesTokenCount", 0)),
                 )
+
+    async def _call_openrouter_with_retry(
+        self,
+        base_url: str,
+        api_key: str,
+        cfg: StageRoutingConfig,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> Tuple[str, int, int]:
+        """Execute OpenRouter request with automatic backoff + reduced max_tokens on 402/429."""
+        active_cfg = cfg
+        last_exc: Optional[Exception] = None
+        for attempt in range(3):
+            try:
+                return await self._call_openai_compat(
+                    base_url, api_key, active_cfg, system_prompt, user_prompt
+                )
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                is_retryable = (
+                    "in_flight_budget_exhausted" in msg
+                    or "429" in msg
+                    or ("402" in msg and "in-flight" in msg)
+                )
+                if not is_retryable or attempt >= 2:
+                    raise
+                # Reduce max_tokens to shrink OpenRouter credit reservation and wait briefly
+                shrunk_tokens = min(active_cfg.max_tokens, 1536 if attempt == 0 else 1024)
+                active_cfg = StageRoutingConfig(
+                    stage_role=active_cfg.stage_role,
+                    provider=active_cfg.provider,
+                    model_name=active_cfg.model_name,
+                    temperature=active_cfg.temperature,
+                    max_tokens=shrunk_tokens,
+                    budget_cap_usd=active_cfg.budget_cap_usd,
+                    custom_objective=active_cfg.custom_objective,
+                    enabled=active_cfg.enabled,
+                )
+                await asyncio.sleep(5.0 * (attempt + 1))
+        raise last_exc or RuntimeError("OpenRouter call failed")
 
     async def _call_openai_compat(
         self,
