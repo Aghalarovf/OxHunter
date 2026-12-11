@@ -63,13 +63,23 @@ class VerumXSyncer:
 
     @staticmethod
     def _clean_asset(token: str) -> str:
-        val = token.strip().strip(".,;:*`'\"()[]")
-        if token.strip().startswith("*."):
+        raw = token.strip()
+        if not raw:
+            return ""
+        if "://" in raw:
+            parsed = urlparse(raw)
+            host = (parsed.netloc or "").strip().lower().strip(".,;:*`'\"()[]")
+            if not host or not any(c.isalnum() for c in host):
+                return ""
+            return host
+        val = raw.strip(".,;:*`'\"()[]")
+        if raw.startswith("*."):
             val = "*." + val.lstrip("*.")
-        if "://" in val:
-            parsed = urlparse(val)
-            return parsed.netloc.lower()
-        return val.split("/")[0].lower()
+        val = val.split("/")[0].lower()
+        stripped = val.lstrip("*.")
+        if not stripped or stripped in {".", ".."} or not any(c.isalnum() for c in stripped):
+            return ""
+        return val
 
     def parse_program_dump(self, raw_content: str) -> Tuple[List[str], List[str], str, str]:
         """Parse HackerOne / Bugcrowd / Intigriti program dumps into in-scope, out-of-scope, bounty, rules."""

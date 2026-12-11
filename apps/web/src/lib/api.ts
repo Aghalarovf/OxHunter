@@ -662,12 +662,20 @@ export async function createAndStartEngagement(
     enabled: true,
   }));
 
+  const cleanedScope = payload.in_scope_domains
+    .map((d) => d.trim())
+    .filter((d) => Boolean(d) && /[a-zA-Z0-9]/.test(d.replace(/^\*\./, "")));
+  const firstScope = cleanedScope[0] || "";
+  const normalizedTargetUrl = firstScope
+    ? /^https?:\/\//i.test(firstScope)
+      ? firstScope
+      : `https://${firstScope.replace(/^\*\./, "")}`
+    : "";
+
   const baseFields = {
     name: payload.name,
-    target_url: payload.in_scope_domains[0]
-      ? `https://${payload.in_scope_domains[0].replace(/^\*\./, "")}`
-      : "",
-    in_scope: payload.in_scope_domains,
+    target_url: normalizedTargetUrl,
+    in_scope: cleanedScope,
     out_of_scope: payload.out_of_scope_domains,
     authorized_test_accounts: payload.authorized_test_accounts
       .flatMap((a) => [a.email, a.username])

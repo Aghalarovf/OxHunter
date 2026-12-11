@@ -43,6 +43,32 @@ from orchestrator.events import EventBus, event_bus
 URL_EXTRACT_RE = re.compile(r"https?://[^\s\"'<>`)\]]+")
 
 
+def _normalize_target_url(target_url: str, in_scope: List[str]) -> str:
+    """Ensure target_url has a valid scheme and hostname (never https://./ or double-scheme)."""
+    candidates: List[str] = []
+    if target_url and target_url.strip():
+        candidates.append(target_url.strip())
+    for item in in_scope or []:
+        if item and item.strip():
+            candidates.append(item.strip())
+
+    for raw in candidates:
+        val = raw
+        # Fix accidental double scheme like https://http://... or https://https://...
+        val = re.sub(r"^https?://(https?://)", r"\1", val, flags=re.IGNORECASE)
+        if not re.match(r"^https?://", val, flags=re.IGNORECASE):
+            val = val.lstrip("*.")
+            if not val or val in {".", ".."} or not any(c.isalnum() for c in val):
+                continue
+            val = f"https://{val}"
+        parsed = urlparse(val)
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host in {".", ".."} or not any(c.isalnum() for c in host):
+            continue
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/")
+    return ""
+
+
 class OrchestratorState(str, Enum):
     SCOPE_COMPILE = "SCOPE_COMPILE"
     STEP1_RECON = "STEP1_RECON"
@@ -618,8 +644,8 @@ class TwoStepOrchestrator:
                 if not eng:
                     raise RuntimeError("Engagement not found")
                 eng_slug = eng.slug
-                eng_target_url = eng.target_url
                 eng_in_scope = list(eng.in_scope or [])
+                eng_target_url = _normalize_target_url(eng.target_url, eng_in_scope)
                 eng_accounts = list(eng.authorized_test_accounts or [])
                 eng_workspace = eng.workspace_path
 
@@ -814,7 +840,9 @@ class TwoStepOrchestrator:
                 allowed_hosts.add(t_host)
 
         discovered: List[Dict[str, str]] = []
-        primary_url = target_url or (f"https://{next(iter(allowed_hosts))}" if allowed_hosts else "")
+        primary_url = _normalize_target_url(target_url, in_scope) or (
+            f"https://{next(iter(allowed_hosts))}" if allowed_hosts else ""
+        )
 
         if primary_url:
             # 1. httpx probe
@@ -1046,11 +1074,12 @@ class TwoStepOrchestrator:
                     run_id=runtime.run_id,
                 )
 
+                safe_base = _normalize_target_url(target_url, [])
                 full_endpoint = (
                     target_path
-                    if target_path.startswith("http")
-                    else f"{target_url.rstrip('/')}/{target_path.lstrip('/')}"
-                    if target_url
+                    if target_path.startswith(("http://", "https://"))
+                    else f"{safe_base.rstrip('/')}/{target_path.lstrip('/')}"
+                    if safe_base
                     else target_path
                 )
 
