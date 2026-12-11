@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # ==============================================================================
 # OxHunter Isolated VerumX8 Runner Sandbox
 #
@@ -12,7 +13,7 @@
 #   - Intended to attach ONLY to `oxhunter_sandbox_net` (`internal: true`).
 #
 # Build from repository root:
-#   docker compose --profile sandbox build verumx-runner
+#   docker compose build verumx-runner
 # ==============================================================================
 
 FROM golang:bookworm AS go-tools
@@ -21,7 +22,9 @@ ENV CGO_ENABLED=0 \
     GOBIN=/out/bin \
     GOTOOLCHAIN=auto
 
-RUN mkdir -p /out/bin && \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out/bin && \
     go install -v github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest && \
     go install -v github.com/projectdiscovery/httpx/cmd/httpx@latest && \
     go install -v github.com/projectdiscovery/katana/cmd/katana@latest && \
@@ -53,7 +56,8 @@ RUN apt-get update && \
 # 2. Install Python dependencies + Playwright Chromium headless runtime
 #    (Run BEFORE copying Go binaries so Python's `httpx` CLI cannot overwrite
 #     ProjectDiscovery's Go `httpx` binary at /usr/local/bin/httpx.)
-RUN pip install --no-cache-dir \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip install \
         playwright \
         httpx \
         requests \

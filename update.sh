@@ -16,6 +16,10 @@
 # ==============================================================================
 set -euo pipefail
 
+# Always use BuildKit layer/mount caching so unchanged layers are never rebuilt.
+export DOCKER_BUILDKIT=1
+export COMPOSE_DOCKER_CLI_BUILD=1
+
 REPO_URL="${OXHUNTER_REPO_URL:-https://github.com/Aghalarovf/OxHunter.git}"
 BRANCH="main"
 FORCE_ALL=0
@@ -204,73 +208,87 @@ check_env_diff
 # ------------------------------------------------------------------------------
 # Selective service rebuild & zero-data-loss DB migration
 # ------------------------------------------------------------------------------
+UP_TO_DATE=0
 if [[ "$NO_RESTART" -eq 1 ]]; then
     echo "[INFO] --no-restart set; skipping Docker Compose rebuild and migrations."
 else
-    SERVICES_TO_UPDATE=()
-    REBUILD_SANDBOX=0
-
-    add_service() {
-        local svc="$1"
-        local existing
-        for existing in "${SERVICES_TO_UPDATE[@]:-}"; do
-            [[ "$existing" == "$svc" ]] && return 0
-        done
-        SERVICES_TO_UPDATE+=("$svc")
-    }
+    CH_PROXY=0
+    CH_RUNNER=0
+    CH_API=0
+    CH_WEB=0
+    RECREATE_ONLY=0
 
     if [[ "$FORCE_ALL" -eq 1 || "$FIRST_GIT_SYNC" -eq 1 ]]; then
-        add_service "safety-proxy"
-        add_service "api"
-        add_service "web"
-        REBUILD_SANDBOX=1
+        CH_PROXY=1; CH_RUNNER=1; CH_API=1; CH_WEB=1
     elif [[ -n "$OLD_HEAD" && "$OLD_HEAD" != "$NEW_HEAD" ]]; then
         CHANGED_FILES="$(git diff --name-only "$OLD_HEAD" "$NEW_HEAD")"
         while IFS= read -r changed; do
             [[ -z "$changed" ]] && continue
             case "$changed" in
                 apps/api/*)
-                    add_service "api"
+                    CH_API=1
                     ;;
                 apps/web/*)
-                    add_service "web"
+                    CH_WEB=1
                     ;;
                 services/safety-proxy/*)
-                    add_service "safety-proxy"
+                    CH_PROXY=1
                     ;;
                 sandboxes/verumx-runner/*|verumx8-8.50.0/*|OxBurp/OxSpaSidecar.py)
-                    REBUILD_SANDBOX=1
+                    CH_RUNNER=1
                     ;;
                 docker-compose.yml)
-                    add_service "safety-proxy"
-                    add_service "api"
-                    add_service "web"
-                    REBUILD_SANDBOX=1
+                    # Config-only change: recreate containers WITHOUT rebuilding images.
+                    RECREATE_ONLY=1
                     ;;
             esac
         done <<< "$CHANGED_FILES"
     fi
 
+    # Single de-duplicated build list (verumx-runner before api/web; each image built once).
+    SERVICES_TO_UPDATE=()
+    [[ "$CH_PROXY" -eq 1 ]] && SERVICES_TO_UPDATE+=("safety-proxy")
+    [[ "$CH_RUNNER" -eq 1 ]] && SERVICES_TO_UPDATE+=("verumx-runner")
+    [[ "$CH_API" -eq 1 ]] && SERVICES_TO_UPDATE+=("api")
+    [[ "$CH_WEB" -eq 1 ]] && SERVICES_TO_UPDATE+=("web")
+
     if [[ ${#SERVICES_TO_UPDATE[@]} -gt 0 ]]; then
         echo "[INFO] Rebuilding & updating changed service(s): ${SERVICES_TO_UPDATE[*]}"
         echo "[INFO] Preserving Docker volumes (oxhunter_pgdata, oxhunter_redisdata), .env, and engagements/."
         "${COMPOSE_CMD[@]}" up -d --build "${SERVICES_TO_UPDATE[@]}"
-    else
-        echo "[INFO] No container service code changed; skipping rebuild."
     fi
 
-    if [[ "$REBUILD_SANDBOX" -eq 1 ]]; then
-        echo "[INFO] Rebuilding & restarting isolated sandbox executor (verumx-runner)..."
-        "${COMPOSE_CMD[@]}" up -d --build verumx-runner
+    if [[ "$RECREATE_ONLY" -eq 1 ]]; then
+        echo "[INFO] docker-compose.yml changed; applying configuration (no image rebuild)..."
+        "${COMPOSE_CMD[@]}" up -d
     fi
 
-    # Run Alembic migrations safely if api container is running
-    if "${COMPOSE_CMD[@]}" ps --status running --services 2>/dev/null | grep -qx "api"; then
-        echo "[INFO] Running database migrations (alembic upgrade head)..."
-        "${COMPOSE_CMD[@]}" exec -T api alembic upgrade head
-        echo "[OK] Database schema is up to date."
-    else
-        echo "[INFO] api service is not currently running; skipping alembic upgrade head."
+    if [[ ${#SERVICES_TO_UPDATE[@]} -eq 0 && "$RECREATE_ONLY" -eq 0 ]]; then
+        RUNNING_SERVICES="$("${COMPOSE_CMD[@]}" ps --status running --services 2>/dev/null || true)"
+        MISSING_SERVICES=()
+        for core_svc in postgres redis safety-proxy verumx-runner api web; do
+            if ! grep -qx "$core_svc" <<< "$RUNNING_SERVICES"; then
+                MISSING_SERVICES+=("$core_svc")
+            fi
+        done
+        if [[ ${#MISSING_SERVICES[@]} -gt 0 ]]; then
+            echo "[INFO] Service(s) not running: ${MISSING_SERVICES[*]}. Starting them (builds only missing images)..."
+            "${COMPOSE_CMD[@]}" up -d
+        else
+            UP_TO_DATE=1
+            echo "All services are already up to date and running."
+        fi
+    fi
+
+    # Run Alembic migrations safely if api container is running (skipped when nothing changed)
+    if [[ "$UP_TO_DATE" -eq 0 ]]; then
+        if "${COMPOSE_CMD[@]}" ps --status running --services 2>/dev/null | grep -qx "api"; then
+            echo "[INFO] Running database migrations (alembic upgrade head)..."
+            "${COMPOSE_CMD[@]}" exec -T api alembic upgrade head
+            echo "[OK] Database schema is up to date."
+        else
+            echo "[INFO] api service is not currently running; skipping alembic upgrade head."
+        fi
     fi
 fi
 

@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     OxHunter Zero-Data-Loss In-Place Updater (Windows PowerShell)
 
@@ -23,6 +23,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Always use BuildKit layer/mount caching so unchanged layers are never rebuilt.
+$env:DOCKER_BUILDKIT = "1"
+$env:COMPOSE_DOCKER_CLI_BUILD = "1"
 
 $RepoUrl = if ($env:OXHUNTER_REPO_URL) { $env:OXHUNTER_REPO_URL } else { "https://github.com/Aghalarovf/OxHunter.git" }
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -163,55 +167,69 @@ if (Test-Path ".env.example") {
 if ($NoRestart) {
     Write-Host "[INFO] -NoRestart set; skipping Docker Compose rebuild and migrations."
 } elseif ($HasDockerCompose) {
-    $Services = New-Object System.Collections.Generic.HashSet[string]
-    $RebuildSandbox = $false
+    $ChProxy = $false; $ChRunner = $false; $ChApi = $false; $ChWeb = $false
+    $RecreateOnly = $false
+    $UpToDate = $false
 
     if ($All -or $FirstGitSync) {
-        [void]$Services.Add("safety-proxy")
-        [void]$Services.Add("api")
-        [void]$Services.Add("web")
-        $RebuildSandbox = $true
+        $ChProxy = $true; $ChRunner = $true; $ChApi = $true; $ChWeb = $true
     } elseif ($OldHead -and ($OldHead -ne $NewHead)) {
         $ChangedFiles = & git diff --name-only $OldHead $NewHead
         foreach ($f in $ChangedFiles) {
-            if ($f -like "apps/api/*") { [void]$Services.Add("api") }
-            elseif ($f -like "apps/web/*") { [void]$Services.Add("web") }
-            elseif ($f -like "services/safety-proxy/*") { [void]$Services.Add("safety-proxy") }
-            elseif ($f -like "sandboxes/verumx-runner/*" -or $f -like "verumx8-8.50.0/*" -or $f -eq "OxBurp/OxSpaSidecar.py") {
-                $RebuildSandbox = $true
-            } elseif ($f -eq "docker-compose.yml") {
-                [void]$Services.Add("safety-proxy")
-                [void]$Services.Add("api")
-                [void]$Services.Add("web")
-                $RebuildSandbox = $true
+            if ($f -like "apps/api/*") { $ChApi = $true }
+            elseif ($f -like "apps/web/*") { $ChWeb = $true }
+            elseif ($f -like "services/safety-proxy/*") { $ChProxy = $true }
+            elseif ($f -like "sandboxes/verumx-runner/*" -or $f -like "verumx8-8.50.0/*" -or $f -eq "OxBurp/OxSpaSidecar.py") { $ChRunner = $true }
+            elseif ($f -eq "docker-compose.yml") {
+                # Config-only change: recreate containers WITHOUT rebuilding images.
+                $RecreateOnly = $true
             }
         }
     }
 
-    if ($Services.Count -gt 0) {
-        $SvcList = @($Services)
+    # Single de-duplicated build list (verumx-runner before api/web; each image built once).
+    $SvcList = @()
+    if ($ChProxy)  { $SvcList += "safety-proxy" }
+    if ($ChRunner) { $SvcList += "verumx-runner" }
+    if ($ChApi)    { $SvcList += "api" }
+    if ($ChWeb)    { $SvcList += "web" }
+
+    if ($SvcList.Count -gt 0) {
         Write-Host "[INFO] Rebuilding & updating changed service(s): $($SvcList -join ', ')"
         Write-Host "[INFO] Preserving Docker volumes (oxhunter_pgdata, oxhunter_redisdata), .env, and engagements/."
         & docker compose up -d --build @SvcList
         if ($LASTEXITCODE -ne 0) { throw "docker compose up -d --build failed." }
-    } else {
-        Write-Host "[INFO] No container service code changed; skipping rebuild."
     }
 
-    if ($RebuildSandbox) {
-        Write-Host "[INFO] Rebuilding & restarting isolated sandbox executor (verumx-runner)..."
-        & docker compose up -d --build verumx-runner
-        if ($LASTEXITCODE -ne 0) { throw "Sandbox executor rebuild failed." }
+    if ($RecreateOnly) {
+        Write-Host "[INFO] docker-compose.yml changed; applying configuration (no image rebuild)..."
+        & docker compose up -d
+        if ($LASTEXITCODE -ne 0) { throw "docker compose up -d failed." }
     }
 
-    $RunningServices = & docker compose ps --status running --services 2>$null
-    if ($RunningServices -contains "api") {
-        Write-Host "[INFO] Running database migrations (alembic upgrade head)..."
-        & docker compose exec -T api alembic upgrade head
-        if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed." }
-        Write-Host "[OK] Database schema is up to date." -ForegroundColor Green
-    } else {
-        Write-Host "[INFO] api service is not currently running; skipping alembic upgrade head."
+    if ($SvcList.Count -eq 0 -and -not $RecreateOnly) {
+        $Running = @(& docker compose ps --status running --services 2>$null)
+        $Missing = @("postgres", "redis", "safety-proxy", "verumx-runner", "api", "web") | Where-Object { $Running -notcontains $_ }
+        if ($Missing.Count -gt 0) {
+            Write-Host "[INFO] Service(s) not running: $($Missing -join ', '). Starting them (builds only missing images)..."
+            & docker compose up -d
+            if ($LASTEXITCODE -ne 0) { throw "docker compose up -d failed." }
+        } else {
+            $UpToDate = $true
+            Write-Host "All services are already up to date and running." -ForegroundColor Green
+        }
+    }
+
+    if (-not $UpToDate) {
+        $RunningServices = & docker compose ps --status running --services 2>$null
+        if ($RunningServices -contains "api") {
+            Write-Host "[INFO] Running database migrations (alembic upgrade head)..."
+            & docker compose exec -T api alembic upgrade head
+            if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed." }
+            Write-Host "[OK] Database schema is up to date." -ForegroundColor Green
+        } else {
+            Write-Host "[INFO] api service is not currently running; skipping alembic upgrade head."
+        }
     }
 }
 
