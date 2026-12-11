@@ -1041,13 +1041,23 @@ class TwoStepOrchestrator:
                     timeout_seconds=60,
                 )
 
-            # 3. katana crawl
+            # 3. katana crawl (extract dynamic routes, forms, query params, and JS endpoints; skip static media/css)
             if tools.get("katana"):
                 res = await self._run_sandbox_tool(
                     runtime,
                     engagement_slug,
                     "recon",
-                    ["katana", "-silent", "-d", "2", "-u", primary_url],
+                    [
+                        "katana",
+                        "-silent",
+                        "-d",
+                        "3",
+                        "-jc",
+                        "-ef",
+                        "css,png,jpg,jpeg,gif,svg,ico,woff,woff2,ttf,eot,map,mp4,webp",
+                        "-u",
+                        primary_url,
+                    ],
                     timeout_seconds=90,
                 )
                 discovered.extend(
@@ -1131,10 +1141,55 @@ class TwoStepOrchestrator:
         )
         return discovered
 
+    @staticmethod
+    def _score_and_classify_path(path: str) -> Optional[Tuple[int, str]]:
+        """Score a discovered path by security relevance and assign an audit category; return None for static noise."""
+        clean = (path or "").strip()
+        if not clean:
+            return None
+        parsed = urlparse(clean)
+        path_only = (parsed.path or clean).lower()
+        query = (parsed.query or "").lower()
+        full_low = f"{path_only}?{query}" if query else path_only
+
+        static_exts = (
+            ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico",
+            ".woff", ".woff2", ".ttf", ".eot", ".map", ".webp", ".mp4", ".pdf",
+        )
+        if any(path_only.endswith(ext) for ext in static_exts):
+            return None
+
+        # Client-side JS: only keep security-relevant JS files (DOM sinks, auth, search, params, api)
+        if path_only.endswith(".js"):
+            js_interesting = any(
+                kw in path_only
+                for kw in ("search", "param", "auth", "login", "admin", "api", "token", "cart", "checkout", "user", "config", "logger")
+            )
+            if not js_interesting:
+                return None
+            return (35, "client-js-audit")
+
+        score = 40
+        if query:
+            score += 80
+        if any(kw in full_low for kw in ("search", "query", "q=", "product", "item", "id=", "category", "comment", "post", "blog")):
+            return (score + 55, "input-validation")
+        if any(kw in full_low for kw in ("login", "signin", "signup", "register", "auth", "oauth", "account", "password", "reset", "session")):
+            return (score + 60, "auth-session")
+        if "graphql" in full_low:
+            return (score + 65, "gql-field")
+        if any(kw in full_low for kw in ("redirect", "next=", "url=", "return", "callback", "stock", "fetch", "proxy", "webhook")):
+            return (score + 60, "ssrf-redirect")
+        if any(kw in full_low for kw in ("admin", "api", "rest", "cart", "order", "checkout", "profile", "user", "export", "report", "download", "tenant", "role")):
+            return (score + 55, "access-control")
+        if path_only in {"/", ""}:
+            return (30, "config-headers")
+        return (score + 20, "input-validation")
+
     async def _collect_real_surface_slices(
         self, engagement_id: str, workspace_path: str
     ) -> List[Tuple[str, str]]:
-        """Gather disjoint (path, hunt_kind) slices strictly from real workspace coverage, hunt-state, and TrafficEvents."""
+        """Gather prioritized, disjoint (path, audit_kind) slices from real coverage, hunt-state, and TrafficEvents."""
         from integrations.verumx_sync import verumx_syncer
 
         paths: List[str] = []
@@ -1163,7 +1218,7 @@ class TwoStepOrchestrator:
                         TrafficEvent.blocked.is_(False),
                     )
                     .order_by(TrafficEvent.created_at.desc())
-                    .limit(100)
+                    .limit(150)
                 )
             ).scalars().all()
             for ev in events:
@@ -1171,19 +1226,21 @@ class TwoStepOrchestrator:
                     seen_paths.add(ev.path)
                     paths.append(ev.path)
 
-        slices: List[Tuple[str, str]] = []
-        for path in paths[:12]:
-            low = path.lower()
-            if "graphql" in low:
-                kind = "gql-field"
-            elif any(tok in low for tok in ("export", "report", "download", "tenant")):
-                kind = "tenant-escape"
-            elif any(tok in low for tok in ("profile", "settings", "role", "user")):
-                kind = "mass-assign"
-            else:
-                kind = "identity-four"
-            slices.append((path, kind))
-        return slices
+        ranked: List[Tuple[int, str, str]] = []
+        js_kept = 0
+        for path in paths:
+            scored = self._score_and_classify_path(path)
+            if scored is None:
+                continue
+            score, kind = scored
+            if kind == "client-js-audit":
+                if js_kept >= 2:
+                    continue
+                js_kept += 1
+            ranked.append((score, path, kind))
+
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        return [(path, kind) for _, path, kind in ranked[:10]]
 
     async def _run_parallel_wave(
         self,
@@ -1255,73 +1312,125 @@ class TwoStepOrchestrator:
                     else target_path
                 )
 
-                # Step A: Ask Wave Hunter LLM to choose a real sandbox command for this slice
-                plan_res = await self._invoke_stage_llm(
-                    runtime,
-                    "wave_hunter",
-                    (
-                        "You are an autonomous VerumX8 Step 1 Wave Hunter operating inside a dedicated Docker container "
-                        "(verumx-runner) with full root shell execution (bash -lc, curl, python3, subfinder, httpx, katana, "
-                        "apt-get, pip, go install, /opt/verumx8/scripts/*). Respond ONLY in JSON: "
-                        '{"tool_argv": ["..."], "rationale": "..."} choosing the most effective command for this slice. '
-                        "Never fabricate results."
-                    ),
-                    json.dumps(
+                # Multi-turn iterative security assessment loop (up to 4 bounded turns per slice)
+                max_turns = 4
+                turn_history: List[Dict[str, Any]] = []
+                total_tokens = 0
+                total_cost = 0.0
+                last_provider = ""
+                last_model = ""
+                last_tool_argv: List[str] = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
+                last_tool_out: Dict[str, Any] = {}
+                has_candidate = False
+                cand_obj: Optional[Dict[str, Any]] = None
+                summary = ""
+
+                for turn in range(1, max_turns + 1):
+                    await self._check_control(runtime, step_delay)
+                    is_final_turn = turn == max_turns
+
+                    step_res = await self._invoke_stage_llm(
+                        runtime,
+                        "wave_hunter",
+                        (
+                            "You are a senior autonomous security assessor (VerumX8 Step 1 Wave Hunter) running inside "
+                            "an isolated Docker container (verumx-runner) with bash, curl, python3, and recon tools.\n"
+                            "Work methodically like an experienced pentester on an authorized target:\n"
+                            "- Turn 1: Inspect the endpoint baseline (HTTP status, security headers, cookies, HTML forms, "
+                            "query/body parameters, linked API endpoints, or JS sink patterns).\n"
+                            "- Subsequent turns: Based ONLY on what you observed in prior turns, run targeted, bounded "
+                            "verification checks for the assigned audit category (input reflection/validation, parameter "
+                            "handling, auth/session controls, access control, CORS/header misconfigurations, or DOM sinks).\n"
+                            "- NEVER fabricate findings. Only report a vulnerability when real stdout/stderr proves it.\n"
+                            "Respond ONLY in strict JSON:\n"
+                            'If running a check (not final turn): {"action": "run_tool", "tool_argv": ["..."], "rationale": "..."}\n'
+                            'If concluding: {"action": "conclude", "has_candidate": true|false, "summary": "...", '
+                            '"candidate": {"title": "...", "vulnerability_class": "...", "cwe_id": "CWE-...", '
+                            '"severity": "critical|high|medium|low", "cvss_score": 7.5, "endpoint": "...", '
+                            '"http_method": "GET|POST", "evidence": "...", "impact": "...", "remediation": "..."} | null}'
+                        ),
+                        json.dumps(
+                            {
+                                "worker": worker_name,
+                                "turn": turn,
+                                "max_turns": max_turns,
+                                "must_conclude_after_this": is_final_turn,
+                                "endpoint": full_endpoint,
+                                "target_path": target_path,
+                                "audit_category": kind,
+                                "available_tools": tools,
+                                "active_objective": runtime.active_objective,
+                                "prior_turns": turn_history[-3:],
+                            }
+                        ),
+                        stage_configs,
+                    )
+
+                    total_tokens += int(step_res["tokens"])
+                    total_cost = round(total_cost + float(step_res["cost_usd"]), 6)
+                    last_provider = step_res["provider"]
+                    last_model = step_res["model_name"]
+                    step_json = step_res.get("parsed") or {}
+                    action = str(step_json.get("action") or ("conclude" if is_final_turn else "run_tool")).lower()
+
+                    if action == "conclude" and turn > 1:
+                        has_candidate = bool(step_json.get("has_candidate")) and not bool(last_tool_out.get("blocked"))
+                        cand_obj = step_json.get("candidate") if isinstance(step_json.get("candidate"), dict) else None
+                        summary = str(step_json.get("summary") or step_res.get("content", ""))[:500]
+                        break
+
+                    tool_argv = step_json.get("tool_argv")
+                    if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
+                        tool_argv = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
+                    last_tool_argv = tool_argv
+
+                    tool_out = await self._run_sandbox_tool(
+                        runtime,
+                        engagement_slug,
+                        "wave_hunter",
+                        tool_argv,
+                        timeout_seconds=60,
+                        env_overrides=actor_env,
+                    )
+                    last_tool_out = tool_out
+                    turn_history.append(
                         {
-                            "worker": worker_name,
-                            "endpoint": full_endpoint,
-                            "target_path": target_path,
-                            "hunt_kind": kind,
-                            "available_tools": tools,
-                            "active_objective": runtime.active_objective,
-                        }
-                    ),
-                    stage_configs,
-                )
-
-                plan_json = plan_res.get("parsed") or {}
-                tool_argv = plan_json.get("tool_argv")
-                if not isinstance(tool_argv, list) or not all(isinstance(a, str) and a for a in tool_argv):
-                    tool_argv = ["curl", "-i", "-sS", "-m", "15", full_endpoint]
-
-                tool_out = await self._run_sandbox_tool(
-                    runtime,
-                    engagement_slug,
-                    "wave_hunter",
-                    tool_argv,
-                    timeout_seconds=60,
-                    env_overrides=actor_env,
-                )
-
-                # Step B: Feed REAL sandbox tool output back to LLM to decide if a grounded candidate exists
-                eval_res = await self._invoke_stage_llm(
-                    runtime,
-                    "wave_hunter",
-                    (
-                        "Evaluate ONLY the actual sandbox tool output below. Do NOT fabricate findings. "
-                        'Respond ONLY in JSON: {"has_candidate": true|false, "summary": "...", "candidate": {...}|null}. '
-                        "If no clear vulnerability evidence appears in stdout/stderr, set has_candidate=false."
-                    ),
-                    json.dumps(
-                        {
-                            "endpoint": full_endpoint,
-                            "hunt_kind": kind,
+                            "turn": turn,
+                            "rationale": str(step_json.get("rationale") or "")[:300],
                             "command": tool_argv,
                             "exit_code": tool_out.get("exit_code"),
                             "blocked": tool_out.get("blocked", False),
-                            "stdout": str(tool_out.get("stdout", ""))[:4000],
-                            "stderr": str(tool_out.get("stderr", ""))[:1000],
+                            "stdout": str(tool_out.get("stdout", ""))[:3000],
+                            "stderr": str(tool_out.get("stderr", ""))[:800],
                         }
-                    ),
-                    stage_configs,
-                )
+                    )
 
-                eval_json = eval_res.get("parsed") or {}
-                has_candidate = bool(eval_json.get("has_candidate")) and not bool(tool_out.get("blocked"))
-                cand_obj = eval_json.get("candidate") if isinstance(eval_json.get("candidate"), dict) else None
-                summary = str(eval_json.get("summary") or eval_res.get("content", ""))[:400]
-                total_tokens = int(plan_res["tokens"]) + int(eval_res["tokens"])
-                total_cost = round(float(plan_res["cost_usd"]) + float(eval_res["cost_usd"]), 6)
+                    if is_final_turn:
+                        eval_res = await self._invoke_stage_llm(
+                            runtime,
+                            "wave_hunter",
+                            (
+                                "Final evaluation of all observed sandbox turns below. Do NOT fabricate findings. "
+                                'Respond ONLY in JSON: {"has_candidate": true|false, "summary": "...", "candidate": {...}|null}. '
+                                "Set has_candidate=true ONLY if concrete vulnerability evidence appears in stdout/stderr."
+                            ),
+                            json.dumps(
+                                {
+                                    "endpoint": full_endpoint,
+                                    "audit_category": kind,
+                                    "turns": turn_history,
+                                }
+                            ),
+                            stage_configs,
+                        )
+                        total_tokens += int(eval_res["tokens"])
+                        total_cost = round(total_cost + float(eval_res["cost_usd"]), 6)
+                        last_provider = eval_res["provider"]
+                        last_model = eval_res["model_name"]
+                        eval_json = eval_res.get("parsed") or {}
+                        has_candidate = bool(eval_json.get("has_candidate")) and not bool(last_tool_out.get("blocked"))
+                        cand_obj = eval_json.get("candidate") if isinstance(eval_json.get("candidate"), dict) else None
+                        summary = str(eval_json.get("summary") or eval_res.get("content", ""))[:500]
 
                 candidate_result: Optional[Dict[str, Any]] = None
                 hunt_obs_id = ""
@@ -1336,9 +1445,10 @@ class TwoStepOrchestrator:
                         payload={
                             "endpoint": full_endpoint,
                             "hunt_kind": kind,
-                            "command": tool_argv,
-                            "exit_code": tool_out.get("exit_code"),
-                            "stdout_excerpt": str(tool_out.get("stdout", ""))[:1500],
+                            "turns": len(turn_history),
+                            "command": last_tool_argv,
+                            "exit_code": last_tool_out.get("exit_code"),
+                            "stdout_excerpt": str(last_tool_out.get("stdout", ""))[:1500],
                         },
                         has_verumx8=bool(tools.get("verumx8")),
                     )
@@ -1348,7 +1458,8 @@ class TwoStepOrchestrator:
                         "http_method": str(cand_obj.get("http_method") or "GET").upper(),
                         "hunt_kind": kind,
                         "hunt_observation_id": hunt_obs_id,
-                        "hunt_stdout": str(tool_out.get("stdout", ""))[:2000],
+                        "hunt_stdout": str(last_tool_out.get("stdout", ""))[:2000],
+                        "reproduction_argv": last_tool_argv,
                         "candidate": cand_obj,
                     }
 
@@ -1356,16 +1467,17 @@ class TwoStepOrchestrator:
                     job = await db.get(WaveJob, job_id)
                     if job:
                         job.status = "COMPLETED"
-                        job.attempts = 1
-                        job.provider = eval_res["provider"]
-                        job.model_name = eval_res["model_name"]
+                        job.attempts = len(turn_history) or 1
+                        job.provider = last_provider
+                        job.model_name = last_model
                         job.tokens_used = total_tokens
                         job.cost_usd = total_cost
                         job.summary = summary
                         job.result_payload = {
-                            "command": tool_argv,
-                            "exit_code": tool_out.get("exit_code"),
-                            "blocked": tool_out.get("blocked", False),
+                            "turns": len(turn_history),
+                            "command": last_tool_argv,
+                            "exit_code": last_tool_out.get("exit_code"),
+                            "blocked": last_tool_out.get("blocked", False),
                             "hunt_observation_id": hunt_obs_id,
                             "has_candidate": bool(candidate_result),
                         }
@@ -1438,7 +1550,12 @@ class TwoStepOrchestrator:
             pjson = plan_res.get("parsed") or {}
             replay_argv = pjson.get("replay_argv")
             if not isinstance(replay_argv, list) or not all(isinstance(a, str) and a for a in replay_argv):
-                replay_argv = ["curl", "-i", "-sS", "-m", "15", "-X", item["http_method"], item["endpoint"]]
+                repro = item.get("reproduction_argv")
+                replay_argv = (
+                    repro
+                    if isinstance(repro, list) and all(isinstance(a, str) and a for a in repro)
+                    else ["curl", "-i", "-sS", "-m", "15", "-X", item["http_method"], item["endpoint"]]
+                )
 
             replay_out = await self._run_sandbox_tool(
                 runtime,
