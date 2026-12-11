@@ -34,6 +34,7 @@ import {
   YAxis,
 } from "recharts";
 import { AppShell } from "@/components/AppShell";
+import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { useI18n } from "@/lib/i18n";
 import {
@@ -699,9 +700,7 @@ export default function CommandCenterPage() {
                             {msg.created_at ? msg.created_at.slice(11, 19) : ""}
                           </span>
                         </div>
-                        <div className="text-slate-200 whitespace-pre-wrap leading-relaxed break-words">
-                          {msg.message}
-                        </div>
+                        <MarkdownMessage content={msg.message} />
                       </div>
                     );
                   })}
@@ -727,10 +726,7 @@ export default function CommandCenterPage() {
                           </span>
                         </div>
                       </div>
-                      <div className="text-slate-200 whitespace-pre-wrap leading-relaxed break-words">
-                        {streamingDraft.text}
-                        <span className="inline-block w-1.5 h-3.5 ml-0.5 align-middle bg-tactical-cyan animate-pulse" />
-                      </div>
+                      <MarkdownMessage content={streamingDraft.text} streaming />
                     </div>
                   )}
                 </>

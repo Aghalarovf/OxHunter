@@ -247,7 +247,10 @@
     "orchestratorThreadDelete": "Delete conversation",
     "orchestratorThreadMessages": "{{count}} msgs",
     "orchestratorKeyHint": "Enter to send · Shift+Enter or Ctrl+Shift+Enter for new line",
-    "orchestratorStreamingBadge": "STREAMING LIVE"
+    "orchestratorStreamingBadge": "STREAMING LIVE",
+    "mdCopyCode": "Copy",
+    "mdDiagramView": "Diagram",
+    "mdSourceView": "Source"
   },
   "wizard": {
     "pageTitle": "New Engagement Wizard",
