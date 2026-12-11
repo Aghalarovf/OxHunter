@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   Cpu,
   GitBranch,
+  Globe,
   Grid3X3,
   Loader2,
   Pause,
@@ -24,6 +25,7 @@ import {
   Users,
 } from "lucide-react";
 import { AppShell } from "@/components/AppShell";
+import { LiveBrowserPanel } from "@/components/LiveBrowserPanel";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { PhaseBadge } from "@/components/StatusBadges";
 import { AttackSurfaceGraph } from "@/components/mission/AttackSurfaceGraph";
@@ -33,10 +35,12 @@ import { DualActorHealth } from "@/components/mission/DualActorHealth";
 import { useI18n } from "@/lib/i18n";
 import {
   ApiError,
+  type BrowserFrame,
   controlEngagementAction,
   createEngagementWebSocket,
   deleteEngagement,
   fetchEngagementBundle,
+  getBrowserFrames,
   injectLiveObjective,
   parseReasoningEvent,
   rerunEngagement,
@@ -58,6 +62,7 @@ import type {
 import { cn, formatCompactNumber, formatCurrency } from "@/lib/utils";
 
 type MissionTab = "graph" | "matrix" | "traffic" | "sessions";
+type RightPanelView = "split" | "browser" | "reasoning";
 
 export default function LiveMissionControlPage({
   params,
@@ -82,6 +87,8 @@ export default function LiveMissionControlPage({
   const [sessions, setSessions] = useState<ActorSessionHealth[]>([]);
 
   const [activeTab, setActiveTab] = useState<MissionTab>("graph");
+  const [rightView, setRightView] = useState<RightPanelView>("split");
+  const [browserFrames, setBrowserFrames] = useState<BrowserFrame[]>([]);
   const [objectiveStage, setObjectiveStage] = useState<StageRole>("wave_hunter");
   const [objectiveInput, setObjectiveInput] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
@@ -105,6 +112,9 @@ export default function LiveMissionControlPage({
         setTraffic(bundle.traffic);
         setJsFiles(bundle.oxburpJs);
         setSessions(bundle.sessions);
+        getBrowserFrames(id)
+          .then((frames) => setBrowserFrames(frames))
+          .catch(() => undefined);
         if (bundle.detail.latest_run_error) {
           setLastStopReason(bundle.detail.latest_run_error);
         }
@@ -140,6 +150,14 @@ export default function LiveMissionControlPage({
       (payload) => {
         const evType = String(payload.type || "");
         const body = (payload.payload as Record<string, unknown> | undefined) || payload;
+        if (evType === "browser_frame" && body && typeof body.frame_id === "string") {
+          const frame = body as unknown as BrowserFrame;
+          setBrowserFrames((prev) => {
+            if (prev.some((f) => f.frame_id === frame.frame_id)) return prev;
+            return [frame, ...prev].slice(0, 30);
+          });
+          return;
+        }
         const parsedEv = parseReasoningEvent(payload);
         if (parsedEv.message) {
           setReasoning((prev) => {
@@ -597,27 +615,81 @@ export default function LiveMissionControlPage({
           </div>
 
           <div className="xl:col-span-7 rounded-xl tactical-card flex flex-col overflow-hidden xl:sticky xl:top-20 xl:self-start">
-            <div className="px-5 py-3.5 border-b border-obsidian-border flex items-center justify-between gap-2">
+            <div className="px-4 py-3 border-b border-obsidian-border flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <Terminal className="h-4 w-4 text-tactical-cyan" />
+                {rightView === "browser" ? (
+                  <Globe className="h-4 w-4 text-tactical-cyan" />
+                ) : (
+                  <Terminal className="h-4 w-4 text-tactical-cyan" />
+                )}
                 <div>
-                  <h2 className="font-display text-base font-semibold text-white">
-                    {t("mission.reasoningStreamTitle")}
+                  <h2 className="font-display text-sm font-semibold text-white">
+                    {rightView === "browser"
+                      ? t("mission.liveBrowserTitle")
+                      : t("mission.reasoningStreamTitle")}
                   </h2>
-                  <p className="text-xs text-slate-400">{t("mission.reasoningStreamSubtitle")}</p>
+                  <p className="text-[11px] text-slate-400">{t("mission.reasoningStreamSubtitle")}</p>
                 </div>
               </div>
 
-              <span
-                className={cn(
-                  "inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-[10px] font-mono",
-                  wsLive ? "text-tactical-emerald" : "text-slate-400"
-                )}
-              >
-                <Radio className={cn("h-3 w-3", wsLive && "animate-pulse")} />
-                <span>{wsLive ? t("mission.streamLive") : t("mission.streamOffline")}</span>
-              </span>
+              <div className="flex items-center gap-2">
+                {/* 3-way Right Panel View Switcher: Split | Live Browser | Reasoning */}
+                <div className="inline-flex rounded-lg bg-obsidian-root border border-obsidian-border p-0.5 text-[10px] font-mono">
+                  {(
+                    [
+                      ["split", t("mission.rightViewSplit")],
+                      ["browser", t("mission.rightViewBrowser")],
+                      ["reasoning", t("mission.rightViewReasoning")],
+                    ] as const
+                  ).map(([mode, label]) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => setRightView(mode)}
+                      className={cn(
+                        "px-2 py-1 rounded-md transition-colors",
+                        rightView === mode
+                          ? "bg-tactical-cyan/20 text-tactical-cyan font-semibold"
+                          : "text-slate-400 hover:text-slate-200"
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-obsidian-root border border-obsidian-border text-[10px] font-mono",
+                    wsLive ? "text-tactical-emerald" : "text-slate-400"
+                  )}
+                >
+                  <Radio className={cn("h-3 w-3", wsLive && "animate-pulse")} />
+                  <span>{wsLive ? t("mission.streamLive") : t("mission.streamOffline")}</span>
+                </span>
+              </div>
             </div>
+
+            {/* Live Browser Viewport (shown in Split and Live Browser views) */}
+            {(rightView === "split" || rightView === "browser") && (
+              <LiveBrowserPanel
+                engagementId={id}
+                defaultUrl={
+                  detail.in_scope_domains?.[0]
+                    ? detail.in_scope_domains[0].startsWith("http")
+                      ? detail.in_scope_domains[0]
+                      : `https://${detail.in_scope_domains[0]}`
+                    : ""
+                }
+                frames={browserFrames}
+                compact={rightView === "split"}
+                onFrameCaptured={(frame) =>
+                  setBrowserFrames((prev) =>
+                    prev.some((f) => f.frame_id === frame.frame_id) ? prev : [frame, ...prev].slice(0, 30)
+                  )
+                }
+              />
+            )}
 
             {/* Live Scan Progress & Phase Stepper */}
             {(() => {
@@ -744,7 +816,13 @@ export default function LiveMissionControlPage({
               );
             })()}
 
-            <div className="flex-1 p-4 space-y-3 max-h-[480px] min-h-[240px] overflow-y-auto bg-[#080B12]">
+            {rightView !== "browser" && (
+            <div
+              className={cn(
+                "flex-1 p-4 space-y-3 overflow-y-auto bg-[#080B12]",
+                rightView === "split" ? "max-h-[280px] min-h-[180px]" : "max-h-[480px] min-h-[240px]"
+              )}
+            >
               {reasoning.length === 0 ? (
                 <div className="h-full flex items-center justify-center py-12 font-mono text-xs text-slate-500">
                   {t("mission.reasoningStreamEmpty")}
@@ -842,6 +920,7 @@ export default function LiveMissionControlPage({
                 })
               )}
             </div>
+            )}
 
             {/* Live Objective Injector */}
             <form

@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from core.db import get_db
@@ -879,3 +881,69 @@ async def export_engagement_report(
         status_code=status.HTTP_400_BAD_REQUEST,
         detail="Unsupported export format. Use one of: markdown, md, pdf, poc, zip",
     )
+
+
+# ---------- Live Browser Viewport Frames (Playwright Chromium Stream) ----------
+
+_FRAME_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,64}$")
+
+
+class LiveBrowserNavigateRequest(BaseModel):
+    url: str = Field(min_length=4, max_length=2000)
+
+
+@router.get("/{engagement_id}/browser/frames")
+async def list_browser_frames(
+    engagement_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    frames = orchestrator.list_live_browser_frames(eng.workspace_path or "")
+    return {"engagement_id": eng.id, "frames": frames}
+
+
+@router.get("/{engagement_id}/browser/frames/{frame_id}")
+async def get_browser_frame_image(
+    engagement_id: str,
+    frame_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> FileResponse:
+    if not _FRAME_ID_RE.match(frame_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid frame_id")
+    eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    if not eng.workspace_path:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found")
+    shot_path = Path(eng.workspace_path) / "live_browser" / f"{frame_id}.jpg"
+    if not shot_path.exists():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Browser frame not found")
+    return FileResponse(path=str(shot_path), media_type="image/jpeg")
+
+
+@router.post("/{engagement_id}/browser/navigate")
+async def navigate_live_browser(
+    engagement_id: str,
+    payload: LiveBrowserNavigateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Any = Depends(get_db),
+) -> Dict[str, Any]:
+    eng = await _get_org_engagement(db, engagement_id, current_user.organization_id)
+    target_url = payload.url.strip()
+    if not target_url.startswith(("http://", "https://")):
+        target_url = f"https://{target_url.lstrip('/')}"
+    res = await orchestrator.capture_live_browser_frame(
+        engagement_id=eng.id,
+        engagement_slug=eng.slug,
+        workspace_path=eng.workspace_path or "",
+        url=target_url,
+        worker_name="operator",
+        action="Manual Navigate",
+        timeout_seconds=35,
+    )
+    if not res.get("ok"):
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=str(res.get("error") or "Failed to capture Live Browser frame"),
+        )
+    return {"ok": True, "frame": res["frame"]}

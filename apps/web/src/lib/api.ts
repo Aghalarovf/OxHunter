@@ -1448,3 +1448,58 @@ export function createEngagementWebSocket(
     onStatusChange?.(false);
   };
 }
+
+export interface BrowserFrame {
+  frame_id: string;
+  engagement_id: string;
+  url: string;
+  requested_url?: string;
+  title?: string;
+  status_code?: number;
+  worker_name: string;
+  action: string;
+  forms_count?: number;
+  xhr_count?: number;
+  timestamp: string;
+  image_url: string;
+}
+
+export async function getBrowserFrames(engagementId: string): Promise<BrowserFrame[]> {
+  const res = await apiFetch<{ engagement_id: string; frames: BrowserFrame[] }>(
+    `/engagements/${encodeURIComponent(engagementId)}/browser/frames`
+  );
+  return Array.isArray(res?.frames) ? res.frames : [];
+}
+
+export async function navigateLiveBrowser(
+  engagementId: string,
+  url: string
+): Promise<BrowserFrame> {
+  const res = await apiFetch<{ ok: boolean; frame: BrowserFrame }>(
+    `/engagements/${encodeURIComponent(engagementId)}/browser/navigate`,
+    {
+      method: "POST",
+      body: JSON.stringify({ url }),
+    }
+  );
+  return res.frame;
+}
+
+export async function fetchBrowserFrameBlobUrl(
+  engagementId: string,
+  frameId: string
+): Promise<string> {
+  const { apiUrl } = await loadRuntimeConfig();
+  const token = getStoredToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const resp = await fetch(
+    `${apiUrl}/engagements/${encodeURIComponent(engagementId)}/browser/frames/${encodeURIComponent(frameId)}`,
+    { headers }
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
+  }
+  const blob = await resp.blob();
+  return URL.createObjectURL(blob);
+}

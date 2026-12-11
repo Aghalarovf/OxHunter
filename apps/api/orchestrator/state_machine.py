@@ -226,6 +226,7 @@ class TwoStepOrchestrator:
         self._kill_proxy_callback = kill_proxy_callback
         self._kill_sandbox_callback = kill_sandbox_callback
         self._runtimes: Dict[str, RunRuntime] = {}
+        self._browser_sem = asyncio.Semaphore(1)
 
     def set_kill_proxy_callback(
         self, callback: Optional[Callable[[str], Coroutine[Any, Any, Dict[str, Any]]]]
@@ -790,6 +791,128 @@ class TwoStepOrchestrator:
         except Exception:
             pass
 
+    @staticmethod
+    def list_live_browser_frames(workspace_path: str) -> List[Dict[str, Any]]:
+        """Read persisted Live Browser frame metadata (newest first, up to 30 frames)."""
+        if not workspace_path:
+            return []
+        meta_path = Path(workspace_path) / "live_browser" / "frames.json"
+        if not meta_path.exists():
+            return []
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return raw[:30]
+        except Exception:
+            pass
+        return []
+
+    async def capture_live_browser_frame(
+        self,
+        engagement_id: str,
+        engagement_slug: str,
+        workspace_path: str,
+        url: str,
+        worker_name: str = "live-browser",
+        action: str = "navigate",
+        run_id: Optional[str] = None,
+        timeout_seconds: int = 35,
+    ) -> Dict[str, Any]:
+        """Run Playwright Chromium in verumx-runner, save JPEG frame into workspace, and broadcast via WebSocket."""
+        clean_url = (url or "").strip()
+        if not clean_url.startswith(("http://", "https://")):
+            return {"ok": False, "error": "URL must start with http:// or https://"}
+
+        frame_id = f"frame_{int(datetime.now(timezone.utc).timestamp() * 1000)}_{uuid.uuid4().hex[:6]}"
+        sandbox_shot = f"/workspace/engagements/{engagement_slug}/live_browser/{frame_id}.jpg"
+        ws_dir = Path(workspace_path) / "live_browser" if workspace_path else None
+        if ws_dir is not None:
+            ws_dir.mkdir(parents=True, exist_ok=True)
+
+        async with self._browser_sem:
+            exec_res = await self.sandbox.exec(
+                engagement_id=engagement_slug,
+                argv=[
+                    "python3",
+                    "/opt/sandbox/dom_inspector.py",
+                    "--url",
+                    clean_url,
+                    "--screenshot",
+                    sandbox_shot,
+                ],
+                timeout_seconds=timeout_seconds,
+            )
+
+        dom_json: Dict[str, Any] = {}
+        stdout_text = str(exec_res.get("stdout", "")).strip()
+        if stdout_text:
+            for line in reversed(stdout_text.splitlines()):
+                line = line.strip()
+                if line.startswith("{") and line.endswith("}"):
+                    try:
+                        parsed = json.loads(line)
+                        if isinstance(parsed, dict):
+                            dom_json = parsed
+                            break
+                    except Exception:
+                        pass
+
+        host_shot = ws_dir / f"{frame_id}.jpg" if ws_dir is not None else None
+        has_image = bool(host_shot and host_shot.exists() and host_shot.stat().st_size > 0)
+        if not has_image:
+            return {
+                "ok": False,
+                "dom": dom_json,
+                "error": dom_json.get("error") or str(exec_res.get("stderr", ""))[:300] or "No screenshot captured",
+            }
+
+        frame_meta: Dict[str, Any] = {
+            "frame_id": frame_id,
+            "engagement_id": engagement_id,
+            "url": str(dom_json.get("final_url") or clean_url),
+            "requested_url": clean_url,
+            "title": str(dom_json.get("title") or "")[:200],
+            "status_code": int(dom_json.get("status_code") or 0),
+            "worker_name": worker_name,
+            "action": action[:160],
+            "forms_count": len(dom_json.get("forms") or []),
+            "xhr_count": len(dom_json.get("xhr_and_fetch") or []),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "image_url": f"/engagements/{engagement_id}/browser/frames/{frame_id}",
+        }
+
+        if ws_dir is not None:
+            meta_path = ws_dir / "frames.json"
+            frames = self.list_live_browser_frames(workspace_path)
+            frames.insert(0, frame_meta)
+            kept = frames[:30]
+            dropped = frames[30:]
+            for old in dropped:
+                old_id = str(old.get("frame_id") or "")
+                if old_id:
+                    try:
+                        (ws_dir / f"{old_id}.jpg").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            try:
+                tmp_meta = ws_dir / ".frames.json.tmp"
+                tmp_meta.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+                tmp_meta.replace(meta_path)
+            except Exception:
+                pass
+
+        try:
+            await self.bus.publish(
+                engagement_id,
+                "browser_frame",
+                frame_meta,
+                run_id=run_id,
+            )
+        except Exception:
+            pass
+
+        return {"ok": True, "frame": frame_meta, "dom": dom_json}
+
     async def _execute_pipeline(
         self, runtime: RunRuntime, step_delay_seconds: float = 0.0
     ) -> None:
@@ -1270,20 +1393,20 @@ class TwoStepOrchestrator:
                 except Exception as exc:
                     await self._log_recovered_error(runtime, "recon", "recon.oxspa", exc)
 
-            # 6. Playwright Headless DOM & XHR Surface Inspector (forms, params, cookie flags, live API routes)
+            # 6. Playwright Headless DOM & XHR Surface Inspector + Live Browser Frame #1
             if dom_inspect and (tools.get("dom_inspector") or tools.get("playwright")):
                 try:
-                    dom_res = await self._run_sandbox_tool(
-                        runtime,
-                        engagement_slug,
-                        "recon",
-                        ["python3", "/opt/sandbox/dom_inspector.py", "--url", primary_url],
+                    cap = await self.capture_live_browser_frame(
+                        engagement_id=runtime.engagement_id,
+                        engagement_slug=engagement_slug,
+                        workspace_path=workspace_path,
+                        url=primary_url,
+                        worker_name="recon",
+                        action="Step 1 Recon — Initial DOM & Surface Capture",
+                        run_id=runtime.run_id,
                         timeout_seconds=60,
                     )
-                    try:
-                        dom_json = json.loads(str(dom_res.get("stdout", "")).strip().splitlines()[-1])
-                    except Exception:
-                        dom_json = {}
+                    dom_json = cap.get("dom") if isinstance(cap.get("dom"), dict) else {}
                     if isinstance(dom_json, dict) and dom_json.get("ok"):
                         update_surface_memory(workspace_path, primary_url, dom_snapshot=dom_json)
                         for rt in dom_json.get("same_origin_routes") or []:
@@ -1634,6 +1757,26 @@ class TwoStepOrchestrator:
                     except Exception as exc:
                         await self._log_recovered_error(runtime, "wave_hunter", f"{worker_name}.dual_actor_diff", exc)
 
+                # Capture Live Browser frame when worker begins inspecting a web route
+                if (
+                    (tools.get("dom_inspector") or tools.get("playwright"))
+                    and full_endpoint.startswith(("http://", "https://"))
+                    and kind != "client-js-audit"
+                ):
+                    try:
+                        await self.capture_live_browser_frame(
+                            engagement_id=runtime.engagement_id,
+                            engagement_slug=engagement_slug,
+                            workspace_path=workspace_path,
+                            url=full_endpoint,
+                            worker_name=worker_name,
+                            action=f"Wave 1 ({kind}) — {target_path}",
+                            run_id=runtime.run_id,
+                            timeout_seconds=25,
+                        )
+                    except Exception:
+                        pass
+
                 for turn in range(1, max_turns + 1):
                     await self._check_control(runtime, step_delay)
                     is_final_turn = turn == max_turns
@@ -1804,6 +1947,20 @@ class TwoStepOrchestrator:
                         "reproduction_argv": last_tool_argv,
                         "candidate": cand_obj,
                     }
+                    if tools.get("dom_inspector") or tools.get("playwright"):
+                        try:
+                            await self.capture_live_browser_frame(
+                                engagement_id=runtime.engagement_id,
+                                engagement_slug=engagement_slug,
+                                workspace_path=workspace_path,
+                                url=str(candidate_result["endpoint"]),
+                                worker_name=worker_name,
+                                action=f"Candidate Found: {str(cand_obj.get('title') or kind)[:80]}",
+                                run_id=runtime.run_id,
+                                timeout_seconds=25,
+                            )
+                        except Exception:
+                            pass
 
                 async with db_manager.session() as db:
                     job = await db.get(WaveJob, job_id)
