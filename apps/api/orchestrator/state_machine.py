@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from sqlalchemy import select
 
@@ -1415,33 +1415,57 @@ class TwoStepOrchestrator:
             return (30, "config-headers")
         return (score + 20, "input-validation")
 
+    @staticmethod
+    def _canonical_route_signature(path: str) -> Tuple[str, Tuple[str, ...]]:
+        """Collapse parameterized duplicates like /catalog/product?productId=14,15,16 or /users/1,/users/2 into one template."""
+        parsed = urlparse((path or "").strip())
+        raw_path = (parsed.path or "/").rstrip("/") or "/"
+        norm_segs: List[str] = []
+        for seg in raw_path.split("/"):
+            if not seg:
+                continue
+            if seg.isdigit():
+                norm_segs.append("{id}")
+            elif re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", seg):
+                norm_segs.append("{uuid}")
+            elif len(seg) >= 16 and re.fullmatch(r"[0-9a-fA-F]+", seg):
+                norm_segs.append("{hex}")
+            else:
+                norm_segs.append(seg.lower())
+        norm_path = "/" + "/".join(norm_segs) if norm_segs else "/"
+        param_names = tuple(sorted(k.lower() for k in parse_qs(parsed.query, keep_blank_values=True).keys()))
+        return (norm_path, param_names)
+
     async def _collect_real_surface_slices(
         self, engagement_id: str, workspace_path: str, max_slices: int = 10
     ) -> List[Tuple[str, str]]:
-        """Gather prioritized, disjoint (path, audit_kind) slices from real coverage, hunt-state, surface_memory, and TrafficEvents."""
+        """Gather prioritized, deduplicated (path, audit_kind) slices from real coverage, hunt-state, surface_memory, and TrafficEvents."""
         from integrations.verumx_sync import verumx_syncer
 
         paths: List[str] = []
         seen_paths: Set[str] = set()
 
+        def _add_path(p: str) -> None:
+            clean = (p or "").strip()
+            if clean and clean not in seen_paths:
+                seen_paths.add(clean)
+                paths.append(clean)
+
         if workspace_path and Path(workspace_path).exists():
             snap = verumx_syncer.sync_workspace_snapshot(Path(workspace_path))
             for row in snap["coverage"].get("rows", []):
                 node = row.get("node", "")
-                path = node.split(" ", 1)[1] if " " in node else node
-                if path and path not in seen_paths:
-                    seen_paths.add(path)
-                    paths.append(path)
+                _add_path(node.split(" ", 1)[1] if " " in node else node)
             for ep in snap["hunt_state"].get("endpoints", []):
-                path = ep.get("path", "")
-                if path and path not in seen_paths:
-                    seen_paths.add(path)
-                    paths.append(path)
+                _add_path(ep.get("path", ""))
             mem = load_compact_surface_memory(workspace_path)
             for rt in mem.get("all_js_and_spa_routes") or []:
-                if rt and rt not in seen_paths:
-                    seen_paths.add(rt)
-                    paths.append(rt)
+                _add_path(str(rt))
+            for ds in mem.get("dom_snapshots") or []:
+                for fm in ds.get("forms") or []:
+                    act = str(fm.get("action") or "").strip()
+                    if act.startswith("/"):
+                        _add_path(act)
 
         async with db_manager.session() as db:
             events = (
@@ -1456,16 +1480,20 @@ class TwoStepOrchestrator:
                 )
             ).scalars().all()
             for ev in events:
-                if ev.path and ev.path not in seen_paths:
-                    seen_paths.add(ev.path)
-                    paths.append(ev.path)
+                if ev.path:
+                    _add_path(ev.path)
 
         ranked: List[Tuple[int, str, str]] = []
+        seen_signatures: Set[Tuple[str, Tuple[str, ...]]] = set()
         js_kept = 0
         for path in paths:
             scored = self._score_and_classify_path(path)
             if scored is None:
                 continue
+            sig = self._canonical_route_signature(path)
+            if sig in seen_signatures:
+                continue
+            seen_signatures.add(sig)
             score, kind = scored
             if kind == "client-js-audit":
                 if js_kept >= 2:
@@ -1622,6 +1650,9 @@ class TwoStepOrchestrator:
                                 "- Subsequent turns: Based ONLY on what you observed in prior turns, run targeted, bounded "
                                 "verification checks for the assigned audit category (input reflection/validation, parameter "
                                 "handling, auth/session controls, access control, CORS/header misconfigurations, or DOM sinks).\n"
+                                "- PIVOT RULE: If a parameter is strictly type-validated (e.g. rejects non-integers with 400 Invalid), "
+                                "do NOT waste remaining turns retrying the same parameter — immediately pivot to secondary forms/POST actions "
+                                "(e.g. XML/JSON endpoints discovered on the page), headers/cookies, or conclude early.\n"
                                 "- NEVER fabricate findings. Only report a vulnerability when real stdout/stderr proves it.\n"
                                 "Respond ONLY in strict compact JSON (keep tool_argv short, under 250 chars):\n"
                                 'If running a check (not final turn): {"action": "run_tool", "tool_argv": ["..."], "rationale": "..."}\n'
@@ -1939,8 +1970,9 @@ class TwoStepOrchestrator:
                         "VerumX8 skill phase has completed. You have full shell access inside the dedicated Docker container "
                         "(verumx-runner: bash, python3, curl, httpx, katana, subfinder, /opt/sandbox/dom_inspector.py).\n"
                         "Think independently like a real pentester auditing an authorized scope:\n"
-                        "- Review wave1_leads and surface_memory first — follow up on promising leads (such as reflected "
-                        "parameters, forms, JS sinks, auth flows, or API routes) with focused verification checks.\n"
+                        "- Review wave1_leads and surface_memory first — prioritize UNTESTED secondary endpoints and concrete anomalies "
+                        "(e.g. XML parsing errors, reflected parameters, POST form actions, JS sinks, auth flows, or API routes). "
+                        "Do NOT waste turns re-testing parameters that Wave 1 already confirmed as strictly validated.\n"
                         "- Keep tool_argv short and concise (under 250 chars) so JSON output is never truncated.\n"
                         "- NEVER fabricate findings. Only report a candidate when concrete proof exists in real tool output.\n"
                         "Respond ONLY in strict compact JSON using ONE of these actions:\n"

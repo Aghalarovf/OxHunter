@@ -392,6 +392,10 @@ def update_surface_memory(
 
         routes = set(data.get("all_js_routes") or [])
         routes.update(pub.get("js_api_routes") or [])
+        for f in pub.get("forms") or []:
+            act = str(f.get("action") or "").strip()
+            if act.startswith("/"):
+                routes.add(act)
         data["all_js_routes"] = sorted(routes)[:120]
 
     if dom_snapshot is not None and dom_snapshot.get("ok"):
@@ -411,6 +415,10 @@ def update_surface_memory(
         data["dom_snapshots"] = snaps[-10:]
         routes = set(data.get("all_js_routes") or [])
         routes.update(dom_snapshot.get("same_origin_routes") or [])
+        for f in dom_snapshot.get("forms") or []:
+            act = str(f.get("action") or "").strip()
+            if act.startswith("/"):
+                routes.add(act)
         data["all_js_routes"] = sorted(routes)[:120]
 
     fd, tmp_name = tempfile.mkstemp(prefix=".surface_mem.", suffix=".tmp", dir=str(mem_path.parent))

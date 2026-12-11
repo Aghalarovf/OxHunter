@@ -131,3 +131,14 @@ def test_exporter_redacts_live_secrets_and_cookies() -> None:
     assert "topsecretcookie999" not in md
     assert fake_jwt not in md
     assert "sid=[REDACTED]; HttpOnly; Secure" in md
+
+
+def test_canonical_route_signature_deduplicates_parameterized_urls() -> None:
+    from orchestrator.state_machine import TwoStepOrchestrator
+
+    sig = TwoStepOrchestrator._canonical_route_signature
+    assert sig("/catalog/product?productId=14") == sig("/catalog/product?productId=15")
+    assert sig("/catalog/product?productId=15") == sig("/catalog/product?productId=16")
+    assert sig("/api/users/123/orders/99") == sig("/api/users/456/orders/12")
+    assert sig("/catalog/product?productId=14") != sig("/catalog/product/stock")
+    assert sig("/catalog/product?productId=14") != sig("/blog?search=test")
