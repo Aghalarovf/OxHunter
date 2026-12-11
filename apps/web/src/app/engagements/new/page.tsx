@@ -70,7 +70,41 @@ export default function NewEngagementWizardPage() {
   const [burpUpstreamUrl, setBurpUpstreamUrl] = useState("");
 
   // Step 3: Stage/Role Hybrid Model & Custom Objective Studio
+  const [orchestrationMode, setOrchestrationMode] = useState<"crew" | "single">("crew");
+  const [singleProvider, setSingleProvider] = useState<LlmProvider>("anthropic");
+  const [singleModel, setSingleModel] = useState<string>(PROVIDER_MODELS[0].models[0]);
+  const [singleCustomMode, setSingleCustomMode] = useState<boolean>(false);
+  const [singleCustomModel, setSingleCustomModel] = useState<string>("");
+  const [singleBudget, setSingleBudget] = useState<number>(250000);
+  const [singleObjective, setSingleObjective] = useState<string>("");
   const [stageConfigs, setStageConfigs] = useState<StageConfigItem[]>(DEFAULT_STAGE_CONFIGS);
+
+  const applySingleModelToAllStages = (
+    provider: LlmProvider,
+    model: string,
+    budget: number,
+    objective: string
+  ) => {
+    setStageConfigs((prev) =>
+      prev.map((item) => ({
+        ...item,
+        provider,
+        model: model.trim() || item.model,
+        token_budget: budget,
+        custom_objective: objective,
+      }))
+    );
+  };
+
+  const handleSwitchOrchestrationMode = (nextMode: "crew" | "single") => {
+    setOrchestrationMode(nextMode);
+    if (nextMode === "single") {
+      const effectiveModel = singleCustomMode
+        ? singleCustomModel.trim() || singleModel
+        : singleModel;
+      applySingleModelToAllStages(singleProvider, effectiveModel, singleBudget, singleObjective);
+    }
+  };
 
   // Submission & errors
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -711,31 +745,230 @@ export default function NewEngagementWizardPage() {
                 <p className="mt-1 text-xs text-slate-400">{t("wizard.studioSubtitle")}</p>
               </div>
 
-              <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
-                  onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.balanced)}
-                  className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-tactical-cyan"
-                >
-                  {t("wizard.applyPresetBalanced")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.deep_audit)}
-                  className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-indigo-300"
-                >
-                  {t("wizard.applyPresetDeepAudit")}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.local)}
-                  className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-tactical-emerald"
-                >
-                  {t("wizard.applyPresetLocal")}
-                </button>
-              </div>
+              {orchestrationMode === "crew" && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.balanced)}
+                    className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-tactical-cyan"
+                  >
+                    {t("wizard.applyPresetBalanced")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.deep_audit)}
+                    className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-indigo-300"
+                  >
+                    {t("wizard.applyPresetDeepAudit")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStageConfigs(PRESET_STAGE_CONFIGS.local)}
+                    className="px-3 py-1.5 rounded-lg bg-obsidian-root hover:bg-obsidian-elevated border border-obsidian-border text-xs font-mono text-tactical-emerald"
+                  >
+                    {t("wizard.applyPresetLocal")}
+                  </button>
+                </div>
+              )}
             </div>
 
+            {/* Mode Selector: Crew vs Single Model */}
+            <div className="grid sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => handleSwitchOrchestrationMode("crew")}
+                className={`p-4 rounded-xl border text-left transition-colors ${
+                  orchestrationMode === "crew"
+                    ? "bg-tactical-cyan/12 border-tactical-cyan/50 shadow-cyanGlow"
+                    : "bg-obsidian-root border-obsidian-border hover:border-obsidian-borderStrong"
+                }`}
+              >
+                <div className="font-display text-sm font-semibold text-white">
+                  {t("wizard.studioModeCrew")}
+                </div>
+                <p className="mt-1 text-xs text-slate-400">{t("wizard.studioModeCrewDesc")}</p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleSwitchOrchestrationMode("single")}
+                className={`p-4 rounded-xl border text-left transition-colors ${
+                  orchestrationMode === "single"
+                    ? "bg-tactical-indigo/15 border-tactical-indigo/55"
+                    : "bg-obsidian-root border-obsidian-border hover:border-obsidian-borderStrong"
+                }`}
+              >
+                <div className="font-display text-sm font-semibold text-white">
+                  {t("wizard.studioModeSingle")}
+                </div>
+                <p className="mt-1 text-xs text-slate-400">{t("wizard.studioModeSingleDesc")}</p>
+              </button>
+            </div>
+
+            {orchestrationMode === "single" ? (
+              (() => {
+                const providerEntry =
+                  PROVIDER_MODELS.find((p) => p.provider === singleProvider) || PROVIDER_MODELS[0];
+                const effectiveModel = singleCustomMode
+                  ? singleCustomModel.trim() || singleModel
+                  : singleModel;
+
+                return (
+                  <div className="p-5 rounded-xl bg-obsidian-root border border-obsidian-border space-y-4">
+                    <div className="px-3 py-2 rounded-lg bg-tactical-indigo/12 border border-tactical-indigo/35 text-xs font-mono text-indigo-200">
+                      {t("wizard.singleModelAppliedBanner", {
+                        provider: providerEntry.label,
+                        model: effectiveModel,
+                      })}
+                    </div>
+
+                    <div className="grid md:grid-cols-12 gap-4">
+                      <div className="md:col-span-4">
+                        <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                          {t("wizard.colProvider")}
+                        </label>
+                        <select
+                          value={singleProvider}
+                          onChange={(e) => {
+                            const nextProv = e.target.value as LlmProvider;
+                            const nextEntry =
+                              PROVIDER_MODELS.find((p) => p.provider === nextProv) ||
+                              PROVIDER_MODELS[0];
+                            const nextDefaultModel = nextEntry.models[0];
+                            setSingleProvider(nextProv);
+                            setSingleModel(nextDefaultModel);
+                            const modelToApply = singleCustomMode
+                              ? singleCustomModel.trim() || nextDefaultModel
+                              : nextDefaultModel;
+                            applySingleModelToAllStages(
+                              nextProv,
+                              modelToApply,
+                              singleBudget,
+                              singleObjective
+                            );
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-obsidian-card border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+                        >
+                          {PROVIDER_MODELS.map((p) => (
+                            <option key={p.provider} value={p.provider}>
+                              {p.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="md:col-span-5">
+                        <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                          {t("wizard.colModel")}
+                        </label>
+                        <select
+                          value={singleCustomMode ? "__custom__" : singleModel}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === "__custom__") {
+                              setSingleCustomMode(true);
+                              if (!singleCustomModel.trim()) {
+                                setSingleCustomModel(singleModel);
+                              }
+                            } else {
+                              setSingleCustomMode(false);
+                              setSingleModel(val);
+                              applySingleModelToAllStages(
+                                singleProvider,
+                                val,
+                                singleBudget,
+                                singleObjective
+                              );
+                            }
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-obsidian-card border border-obsidian-border font-mono text-xs text-tactical-cyan focus:border-tactical-cyan focus:outline-none"
+                        >
+                          {providerEntry.models.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                          <option value="__custom__">
+                            {t("wizard.singleModelCustomOption")}
+                          </option>
+                        </select>
+
+                        {singleCustomMode && (
+                          <div className="mt-2 space-y-1">
+                            <label className="block text-[10px] font-mono uppercase text-slate-500">
+                              {t("wizard.singleModelCustomLabel")}
+                            </label>
+                            <input
+                              type="text"
+                              value={singleCustomModel}
+                              onChange={(e) => {
+                                const customVal = e.target.value;
+                                setSingleCustomModel(customVal);
+                                if (customVal.trim()) {
+                                  applySingleModelToAllStages(
+                                    singleProvider,
+                                    customVal,
+                                    singleBudget,
+                                    singleObjective
+                                  );
+                                }
+                              }}
+                              placeholder={t("wizard.singleModelCustomPlaceholder")}
+                              className="w-full px-3 py-2 rounded-lg bg-obsidian-card border border-tactical-cyan/45 font-mono text-xs text-white placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
+                            />
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="md:col-span-3">
+                        <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                          {t("wizard.singleModelGlobalBudget")}
+                        </label>
+                        <input
+                          type="number"
+                          step={50000}
+                          min={50000}
+                          value={singleBudget}
+                          onChange={(e) => {
+                            const nextBudget = Number(e.target.value) || 100000;
+                            setSingleBudget(nextBudget);
+                            applySingleModelToAllStages(
+                              singleProvider,
+                              effectiveModel,
+                              nextBudget,
+                              singleObjective
+                            );
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-obsidian-card border border-obsidian-border font-mono text-xs text-slate-200 focus:border-tactical-cyan focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                        {t("wizard.singleModelGlobalObjective")}
+                      </label>
+                      <textarea
+                        rows={3}
+                        value={singleObjective}
+                        onChange={(e) => {
+                          const nextObj = e.target.value;
+                          setSingleObjective(nextObj);
+                          applySingleModelToAllStages(
+                            singleProvider,
+                            effectiveModel,
+                            singleBudget,
+                            nextObj
+                          );
+                        }}
+                        placeholder={t("wizard.objectivePlaceholder")}
+                        className="w-full px-3 py-2 rounded-lg bg-obsidian-card border border-obsidian-border text-xs text-slate-200 placeholder:text-slate-600 focus:border-tactical-cyan focus:outline-none"
+                      />
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
             <div className="space-y-3">
               {STAGE_ROLES_ORDER.map((role) => {
                 const cfg = stageConfigs.find((c) => c.role === role)!;
@@ -824,6 +1057,7 @@ export default function NewEngagementWizardPage() {
                 );
               })}
             </div>
+            )}
           </div>
         )}
 
