@@ -1,0 +1,225 @@
+﻿<#
+.SYNOPSIS
+    OxHunter Zero-Data-Loss In-Place Updater (Windows PowerShell)
+
+.DESCRIPTION
+    Pulls latest updates from https://github.com/Aghalarovf/OxHunter.git,
+    rebuilds ONLY changed Docker Compose services, runs Alembic schema migrations,
+    and warns if new keys were added to .env.example — without ever touching .env,
+    engagements/, or PostgreSQL / Redis Docker volumes.
+
+.EXAMPLE
+    .\update.ps1
+    .\update.ps1 -Branch main -All
+    .\update.ps1 -NoRestart
+    .\update.ps1 -Stash
+#>
+[CmdletBinding()]
+param(
+    [string]$Branch = "main",
+    [switch]$All,
+    [switch]$NoRestart,
+    [switch]$Stash
+)
+
+$ErrorActionPreference = "Stop"
+
+$RepoUrl = if ($env:OXHUNTER_REPO_URL) { $env:OXHUNTER_REPO_URL } else { "https://github.com/Aghalarovf/OxHunter.git" }
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+Set-Location $ScriptDir
+
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    Write-Error "git is required to run update.ps1."
+    exit 1
+}
+
+$HasDockerCompose = $false
+if (-not $NoRestart) {
+    $null = & docker compose version 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $HasDockerCompose = $true
+    } else {
+        Write-Warning "Docker Compose not available; continuing with Git update only."
+        $NoRestart = $true
+    }
+}
+
+Write-Host "==================================================================" -ForegroundColor Cyan
+Write-Host " OxHunter In-Place Updater (branch: $Branch)" -ForegroundColor Cyan
+Write-Host "==================================================================" -ForegroundColor Cyan
+
+$FirstGitSync = $false
+$StashCreated = $false
+$OldHead = ""
+$NewHead = ""
+
+if (-not (Test-Path ".git")) {
+    Write-Host "[INFO] No .git directory found (e.g. ZIP install). Bootstrapping Git safely..."
+    Write-Host "[INFO] Untracked local files (.env, engagements/) will NOT be overwritten."
+    & git init | Out-Null
+    & git remote add origin $RepoUrl
+    & git fetch origin $Branch
+    if ($LASTEXITCODE -ne 0) { throw "git fetch origin $Branch failed." }
+    & git reset --mixed "origin/$Branch"
+    & git checkout -f "origin/$Branch" -- .
+    & git branch -M $Branch
+    & git branch --set-upstream-to="origin/$Branch" $Branch 2>$null
+    $NewHead = (& git rev-parse HEAD).Trim()
+    $FirstGitSync = $true
+    Write-Host "[OK] Synced working tree to origin/$Branch ($($NewHead.Substring(0, 8)))." -ForegroundColor Green
+} else {
+    $null = & git remote get-url origin 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "[INFO] Adding missing origin remote: $RepoUrl"
+        & git remote add origin $RepoUrl
+    }
+
+    & git diff --quiet
+    $DirtyWork = ($LASTEXITCODE -ne 0)
+    & git diff --cached --quiet
+    $DirtyIndex = ($LASTEXITCODE -ne 0)
+
+    if ($DirtyWork -or $DirtyIndex) {
+        if ($Stash) {
+            $Stamp = Get-Date -Format "yyyyMMdd_HHmmss"
+            $StashMsg = "oxhunter-update-$Stamp"
+            Write-Host "[INFO] Stashing local tracked changes ($StashMsg)..."
+            & git stash push -m $StashMsg
+            if ($LASTEXITCODE -ne 0) { throw "git stash push failed." }
+            $StashCreated = $true
+        } else {
+            Write-Error "Local tracked files have uncommitted changes. Commit them or re-run with: .\update.ps1 -Stash"
+            exit 1
+        }
+    }
+
+    $OldHead = (& git rev-parse HEAD).Trim()
+    Write-Host "[INFO] Fetching origin/$Branch..."
+    & git fetch origin $Branch
+    if ($LASTEXITCODE -ne 0) { throw "git fetch origin $Branch failed." }
+
+    $CurrentBranch = (& git rev-parse --abbrev-ref HEAD).Trim()
+    if ($CurrentBranch -ne $Branch) {
+        Write-Host "[INFO] Switching branch $CurrentBranch -> $Branch..."
+        & git checkout $Branch 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            & git checkout -b $Branch "origin/$Branch"
+        }
+    }
+
+    Write-Host "[INFO] Pulling fast-forward updates..."
+    & git pull --ff-only origin $Branch
+    if ($LASTEXITCODE -ne 0) { throw "git pull --ff-only origin $Branch failed." }
+    $NewHead = (& git rev-parse HEAD).Trim()
+
+    if ($OldHead -eq $NewHead) {
+        Write-Host "[OK] Already up to date at $($NewHead.Substring(0, 8))." -ForegroundColor Green
+    } else {
+        Write-Host "[OK] Updated $($OldHead.Substring(0, 8)) -> $($NewHead.Substring(0, 8))." -ForegroundColor Green
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Compare .env.example vs .env for newly added keys
+# ------------------------------------------------------------------------------
+if (Test-Path ".env.example") {
+    if (-not (Test-Path ".env")) {
+        Write-Warning ".env file does not exist yet. Create one with: Copy-Item .env.example .env"
+    } else {
+        $EnvKeys = @{}
+        foreach ($line in Get-Content ".env") {
+            $trimmed = $line.Trim()
+            if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+            if ($trimmed -match "^([A-Za-z_][A-Za-z0-9_]*)\s*=") {
+                $EnvKeys[$Matches[1]] = $true
+            }
+        }
+        $MissingKeys = @()
+        foreach ($line in Get-Content ".env.example") {
+            $trimmed = $line.Trim()
+            if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
+            if ($trimmed -match "^([A-Za-z_][A-Za-z0-9_]*)\s*=") {
+                $k = $Matches[1]
+                if (-not $EnvKeys.ContainsKey($k)) {
+                    $MissingKeys += $k
+                }
+            }
+        }
+        if ($MissingKeys.Count -gt 0) {
+            Write-Host ""
+            Write-Warning "New environment variable(s) found in .env.example that are missing from .env:"
+            foreach ($k in $MissingKeys) {
+                Write-Host "       - $k" -ForegroundColor Yellow
+            }
+            Write-Host "       Review .env.example and add any needed values to .env." -ForegroundColor Yellow
+            Write-Host ""
+        }
+    }
+}
+
+# ------------------------------------------------------------------------------
+# Selective service rebuild & zero-data-loss DB migration
+# ------------------------------------------------------------------------------
+if ($NoRestart) {
+    Write-Host "[INFO] -NoRestart set; skipping Docker Compose rebuild and migrations."
+} elseif ($HasDockerCompose) {
+    $Services = New-Object System.Collections.Generic.HashSet[string]
+    $RebuildSandbox = $false
+
+    if ($All -or $FirstGitSync) {
+        [void]$Services.Add("safety-proxy")
+        [void]$Services.Add("api")
+        [void]$Services.Add("web")
+        $RebuildSandbox = $true
+    } elseif ($OldHead -and ($OldHead -ne $NewHead)) {
+        $ChangedFiles = & git diff --name-only $OldHead $NewHead
+        foreach ($f in $ChangedFiles) {
+            if ($f -like "apps/api/*") { [void]$Services.Add("api") }
+            elseif ($f -like "apps/web/*") { [void]$Services.Add("web") }
+            elseif ($f -like "services/safety-proxy/*") { [void]$Services.Add("safety-proxy") }
+            elseif ($f -like "sandboxes/verumx-runner/*" -or $f -like "verumx8-8.50.0/*" -or $f -eq "OxBurp/OxSpaSidecar.py") {
+                $RebuildSandbox = $true
+            } elseif ($f -eq "docker-compose.yml") {
+                [void]$Services.Add("safety-proxy")
+                [void]$Services.Add("api")
+                [void]$Services.Add("web")
+            }
+        }
+    }
+
+    if ($Services.Count -gt 0) {
+        $SvcList = @($Services)
+        Write-Host "[INFO] Rebuilding & updating changed service(s): $($SvcList -join ', ')"
+        Write-Host "[INFO] Preserving Docker volumes (oxhunter_pgdata, oxhunter_redisdata), .env, and engagements/."
+        & docker compose up -d --build @SvcList
+        if ($LASTEXITCODE -ne 0) { throw "docker compose up -d --build failed." }
+    } else {
+        Write-Host "[INFO] No container service code changed; skipping rebuild."
+    }
+
+    if ($RebuildSandbox) {
+        Write-Host "[INFO] Rebuilding isolated sandbox image (verumx-runner)..."
+        & docker compose --profile sandbox build verumx-runner
+        if ($LASTEXITCODE -ne 0) { throw "Sandbox image build failed." }
+    }
+
+    $RunningServices = & docker compose ps --status running --services 2>$null
+    if ($RunningServices -contains "api") {
+        Write-Host "[INFO] Running database migrations (alembic upgrade head)..."
+        & docker compose exec -T api alembic upgrade head
+        if ($LASTEXITCODE -ne 0) { throw "alembic upgrade head failed." }
+        Write-Host "[OK] Database schema is up to date." -ForegroundColor Green
+    } else {
+        Write-Host "[INFO] api service is not currently running; skipping alembic upgrade head."
+    }
+}
+
+if ($StashCreated) {
+    Write-Host "[INFO] Restoring stashed local tracked changes (git stash pop)..."
+    & git stash pop
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "git stash pop reported conflicts; resolve them manually (stash preserved)."
+    }
+}
+
+Write-Host "[DONE] OxHunter update complete." -ForegroundColor Green

@@ -1,0 +1,85 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    color-scheme: dark;
+  }
+
+  html,
+  body {
+    background-color: #06080d;
+    color: #e2e8f0;
+    min-height: 100%;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    border-color: #1c2536;
+  }
+}
+
+.tactical-grid {
+  background-image:
+    linear-gradient(to right, rgba(28, 37, 54, 0.32) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(28, 37, 54, 0.32) 1px, transparent 1px);
+  background-size: 36px 36px;
+}
+
+.tactical-card {
+  background-color: #0d111a;
+  border: 1px solid #1c2536;
+  box-shadow: 0 12px 32px -18px rgba(0, 0, 0, 0.85);
+}
+
+.tactical-elevated {
+  background-color: #141b29;
+  border: 1px solid #26344d;
+  box-shadow: 0 20px 50px -16px rgba(0, 0, 0, 0.9);
+}
+
+/* Custom crisp scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: #06080d;
+}
+::-webkit-scrollbar-thumb {
+  background: #1c2536;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #2c3b57;
+}
+
+/* React Flow Obsidian overrides */
+.react-flow__background {
+  background-color: #06080d !important;
+}
+.react-flow__controls {
+  background-color: #0d111a !important;
+  border: 1px solid #1c2536 !important;
+  border-radius: 8px !important;
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background-color: #0d111a !important;
+  border-bottom: 1px solid #1c2536 !important;
+  fill: #94a3b8 !important;
+}
+.react-flow__controls-button:hover {
+  background-color: #141b29 !important;
+  fill: #06b6d4 !important;
+}
+.react-flow__minimap {
+  background-color: #0d111a !important;
+  border: 1px solid #1c2536 !important;
+  border-radius: 8px !important;
+}
+.react-flow__attribution {
+  display: none !important;
+}

@@ -1,0 +1,165 @@
+body {
+  width: 320px;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  margin: 0;
+  padding: 14px;
+  background-color: #12141a;
+  color: #e6edf3;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  border-bottom: 1px solid #30363d;
+  padding-bottom: 10px;
+  margin-bottom: 12px;
+}
+
+.logo {
+  font-weight: 700;
+  font-size: 15px;
+  letter-spacing: 0.5px;
+  color: #58a6ff;
+}
+
+.badge {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 12px;
+  font-weight: 600;
+}
+
+.badge-online {
+  background-color: #238636;
+  color: #ffffff;
+}
+
+.badge-offline {
+  background-color: #da3633;
+  color: #ffffff;
+}
+
+.section {
+  margin-bottom: 12px;
+  background-color: #161b22;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 10px;
+}
+
+.section-title {
+  display: block;
+  font-size: 10px;
+  font-weight: 700;
+  color: #8b949e;
+  margin-bottom: 8px;
+  letter-spacing: 0.5px;
+}
+
+.role-selector {
+  display: flex;
+  gap: 8px;
+}
+
+.role-card {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 8px 6px;
+  border: 1px solid #30363d;
+  border-radius: 5px;
+  cursor: pointer;
+  background-color: #0d1117;
+  transition: all 0.2s ease;
+  text-align: center;
+}
+
+.role-card input {
+  display: none;
+}
+
+.role-card.selected {
+  border-color: #58a6ff;
+  background-color: #1f2937;
+}
+
+.role-name {
+  font-weight: 600;
+  font-size: 12px;
+  color: #f0f6fc;
+}
+
+.role-desc {
+  font-size: 10px;
+  color: #8b949e;
+  margin-top: 2px;
+}
+
+.info-row {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.info-row:last-child {
+  margin-bottom: 0;
+}
+
+.info-label {
+  color: #8b949e;
+}
+
+.info-value {
+  color: #f0f6fc;
+  font-family: monospace;
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.actions {
+  margin-bottom: 12px;
+}
+
+.btn {
+  width: 100%;
+  padding: 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  border: none;
+  transition: background-color 0.2s;
+}
+
+.btn-primary {
+  background-color: #238636;
+  color: #ffffff;
+}
+
+.btn-primary:hover {
+  background-color: #2ea043;
+}
+
+.btn-primary:active {
+  background-color: #1f702e;
+}
+
+.footer {
+  font-size: 11px;
+  color: #8b949e;
+  border-top: 1px solid #21262d;
+  padding-top: 8px;
+}
+
+.toggle-container {
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  gap: 6px;
+}

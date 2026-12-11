@@ -1,0 +1,189 @@
+name: oxhunter-labs
+
+# ==============================================================================
+# OxHunter Local OWASP Testing Labs
+# Spins up OWASP Juice Shop (:3001) and OWASP crAPI (:8880 + MailHog :8025)
+# on a dedicated lab network (oxhunter_lab_net) for safe autonomous validation.
+#
+# Usage:
+#   docker compose -f labs/docker-compose.labs.yml up -d
+#
+# To allow OxHunter Safety Proxy to reach these local labs, set:
+#   ALLOW_LOCAL_LAB=true in .env and enable allow_local_lab=true on your engagement.
+# ==============================================================================
+
+services:
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: oxhunter-lab-juiceshop
+    restart: unless-stopped
+    ports:
+      - "${JUICESHOP_PORT:-3001}:3000"
+    environment:
+      NODE_ENV: unsafe
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/rest/admin/application-version || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    networks:
+      - oxhunter_lab_net
+
+  # ----------------------------------------------------------------------------
+  # OWASP crAPI Stack (API Gateway on port 8880, MailHog inbox on port 8025)
+  # ----------------------------------------------------------------------------
+  crapi-postgres:
+    image: postgres:14-alpine
+    container_name: oxhunter-lab-crapi-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: crapi
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: crapi-lab-password
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d crapi"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - postgresdb
+
+  crapi-mongodb:
+    image: mongo:4.4
+    container_name: oxhunter-lab-crapi-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: admin
+      MONGO_INITDB_ROOT_PASSWORD: crapi-lab-password
+      MONGO_INITDB_DATABASE: crapi
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - mongodb
+
+  crapi-mailhog:
+    image: mailhog/mailhog:v1.0.1
+    container_name: oxhunter-lab-crapi-mailhog
+    restart: unless-stopped
+    ports:
+      - "${CRAPI_MAILHOG_PORT:-8025}:8025"
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - mailhog
+
+  crapi-identity:
+    image: crapi/crapi-identity:latest
+    container_name: oxhunter-lab-crapi-identity
+    restart: unless-stopped
+    environment:
+      DB_DRIVER: postgresql
+      DB_HOST: postgresdb
+      DB_PORT: "5432"
+      DB_NAME: crapi
+      DB_USER: admin
+      DB_PASSWORD: crapi-lab-password
+      MAILHOG_HOST: mailhog
+      MAILHOG_PORT: "1025"
+      MAILHOG_DOMAIN: example.com
+      SERVER_PORT: "8080"
+      ENABLE_LOG4J: "false"
+    depends_on:
+      crapi-postgres:
+        condition: service_healthy
+      crapi-mailhog:
+        condition: service_started
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - crapi-identity
+
+  crapi-community:
+    image: crapi/crapi-community:latest
+    container_name: oxhunter-lab-crapi-community
+    restart: unless-stopped
+    environment:
+      DB_DRIVER: postgresql
+      DB_HOST: postgresdb
+      DB_PORT: "5432"
+      DB_NAME: crapi
+      DB_USER: admin
+      DB_PASSWORD: crapi-lab-password
+      MONGO_DB_DRIVER: mongodb
+      MONGO_DB_HOST: mongodb
+      MONGO_DB_PORT: "27017"
+      MONGO_DB_NAME: crapi
+      MONGO_DB_USER: admin
+      MONGO_DB_PASSWORD: crapi-lab-password
+      IDENTITY_SERVICE: crapi-identity:8080
+      SERVER_PORT: "8087"
+    depends_on:
+      crapi-postgres:
+        condition: service_healthy
+      crapi-mongodb:
+        condition: service_started
+      crapi-identity:
+        condition: service_started
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - crapi-community
+
+  crapi-workshop:
+    image: crapi/crapi-workshop:latest
+    container_name: oxhunter-lab-crapi-workshop
+    restart: unless-stopped
+    environment:
+      DB_DRIVER: postgresql
+      DB_HOST: postgresdb
+      DB_PORT: "5432"
+      DB_NAME: crapi
+      DB_USER: admin
+      DB_PASSWORD: crapi-lab-password
+      MONGO_DB_DRIVER: mongodb
+      MONGO_DB_HOST: mongodb
+      MONGO_DB_PORT: "27017"
+      MONGO_DB_NAME: crapi
+      MONGO_DB_USER: admin
+      MONGO_DB_PASSWORD: crapi-lab-password
+      IDENTITY_SERVICE: crapi-identity:8080
+      SERVER_PORT: "8000"
+    depends_on:
+      crapi-postgres:
+        condition: service_healthy
+      crapi-mongodb:
+        condition: service_started
+      crapi-identity:
+        condition: service_started
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - crapi-workshop
+
+  crapi-web:
+    image: crapi/crapi-web:latest
+    container_name: oxhunter-lab-crapi-web
+    restart: unless-stopped
+    ports:
+      - "${CRAPI_PORT:-8880}:80"
+    environment:
+      IDENTITY_SERVICE: crapi-identity:8080
+      COMMUNITY_SERVICE: crapi-community:8087
+      WORKSHOP_SERVICE: crapi-workshop:8000
+      MAILHOG_WEB_SERVICE: mailhog:8025
+    depends_on:
+      - crapi-identity
+      - crapi-community
+      - crapi-workshop
+    networks:
+      oxhunter_lab_net:
+        aliases:
+          - crapi-web
+
+networks:
+  oxhunter_lab_net:
+    name: oxhunter_lab_net
+    driver: bridge

@@ -1,0 +1,129 @@
+# Checks run during build
+
+- [x] Directory name equals frontmatter name `verumx8`
+- [x] Description is unquoted, no colon-space, no angle brackets, under 1024 chars
+- [x] SKILL.md under 500 lines
+- [x] Version 8.50.0
+- [x] Intercept history (Caido/Burp/HAR) → hunt-state without recon; TOOL-ABSENT if no proxy
+- [x] Optional operator-named Replay model (`REPLAY_MODEL`)
+- [x] Step-1 leftovers + no open wave → wave-required or leftover wave (never a lone hop that skips siblings)
+- [x] oob-sink, upload, csrf, stored-xss, chain leftovers; debrief excerpt → grounded card
+- [x] jwt-probe / write-tamper / endpoint-probe / graphql_recon --engagement write OBS
+- [x] Wave jobs disjoint per (path, kind); identity-four + oracle-sink same route
+- [x] mass-assign, gql-field, batch-id, invite-token, tenant-escape, session-health leftovers
+- [x] DOM assignment sinks; HAR ingest without recon rerun; Playwright TOOL-ABSENT fail-open
+- [x] HTTP helpers with --engagement write an observation
+- [x] findings_gate + promote roles + default hunt OBS role
+- [x] Debrief refuses deep without matching OBS; identity-four leftover
+- [x] sinks[] from JS/HAR; optional archive_hints; guardian fetch gate
+- [x] Second-look, COVERAGE.md, 429 return, guardian DELETE, WS frame leftover
+- [x] Grounded sink → oracle-sink leftover (xss_oracle/injection_oracle); skip jwt/idle forbidden
+- [x] Isolated replay OBS required for promote SURVIVES
+- [x] Disjoint leftover wave (coordinate_wave / debrief_wave / guardian_scope)
+- [x] Open-shadow innerHTML, first-scroll/IO XHR, 2–3 click wizard hops
+- [x] Hash-view XHR merge, first WS/SSE frames, GET-dead PATCH/JSON
+- [x] HTML-entity hrefs, template/srcdoc/object/embed, sendBeacon
+- [x] template-literal paths, new Request(), router.push/navigate hops
+- [x] new URL(), HTML meta-refresh, CSS url()/@import
+- [x] base-href relative links, importmap chunks, fromCharCode/hex-escape paths
+- [x] Link/Location/Refresh headers, web-app manifests, atob/decodeURIComponent paths
+- [x] iframe documents, modulepreload/preload chunks, JSON/__NEXT_DATA__ bootstrap
+- [x] Worker/SW bodies, two-arg XHR open, click/wizard location hops
+- [x] Concat JS URLs, client gql documents without introspection, SPA path: configs
+- [x] Hash-view API join; GraphQL nested INPUT; required POST body keys
+- [x] Soft-404/401 wall collapse; leftover unfuzzed prefixes scheduled
+- [x] Fail-closed recon_pass; coverage_derived from hunt-state; JS-only WS/SSE next-action
+- [x] recon_pass fuzz + router-view XHR + non-GET paths → next_action
+- [x] recon_pass one-pass + identity-delta + client-router → next_action
+- [x] Click-only XHR, lazy JS chunks, PUT/header param mine → next_action
+- [x] Form POST crawl + source maps + POST/JSON param mine → next_action
+- [x] auth_crawl + graphql_recon + param_mine wired into next_action
+- [x] discover robots/sitemap/OpenAPI paths; ffuf recursion on live dirs
+- [x] ffuf_recon: auth prefix fuzz, 401=live, hunt-state hits, next_action recon-hit / map-gap
+- [x] Live surface ≠ OpenAPI: discover_surface 401=live; map-gap not idle; leaked ids use observed prefixes
+- [x] Coverage-gated stop: finding count is not hunt-complete; next_action schedules harvested-id and coverage-gap hops
+- [x] Hunt kernel: product-first, Intensify, identity-four, exactly one next action
+- [x] Step 1 has no unconditional jwt/protocol/race/auth-lifecycle catalog
+- [x] SESSION cap is 60 lines (one number)
+- [x] Scribe copies FINDINGS only after Critic SURVIVES + observation id
+- [x] Confidence labels include BLOCKED-ENV and TOOL-ABSENT
+- [x] deny-ok retired (expected-allow / expected-deny / blocked-prereq)
+- [x] Standalone injection/XSS queue-eligible when sink grounded
+- [x] next_action.py prefers leak/instance over tourism probes
+- [x] harvest_surface.py records instance routes and owned ids
+- [x] observe.py + promote.py reject prose-only claims
+- [x] xss_oracle.py execution witness; injection_oracle.py baseline/anomalous/control
+- [x] Generated REPORT-F-*/poc-F-* and evidence/PROOF-* not shipped as skill content
+- [x] One filesystem name per helper (no hyphen/underscore duplicate bodies)
+- [x] Hard Rule: never ask authorization / program letter; operator-named host binds
+- [x] Operator supremacy over RULES methodology gates (auto-scan etc.) + OPERATOR-OVERRIDE journal
+- [x] diff-test --mutate + allow-host + truncated + redirects
+- [x] oob no shared /tmp; exact token; foreign PID refuse
+- [x] AUTH env:// only; poc-export redacts
+- [x] Batch IDOR + confirm≠stored + session health
+- [x] Finding-triggered sibling on IDOR prefix
+- [x] Property-level MATRIX + trusted-proxy headers
+- [x] Canary money in logic-joints
+- [x] No pipe-to-shell in autonomy
+- [x] Sibling hop + packet-first sign + auth-aware remap in methodology
+- [x] Identity four in auth-prereq
+- [x] Critic 25-29 public-UI / GQL schema / sign / missing-auth / patch-id
+- [x] A-B-A in product-brain
+- [x] Logic count + idempotent-race in logic-joints/critic
+- [x] T1 surface order in EV
+- [x] Oracle confirm bar + extra critic kills
+- [x] shape-missing coverage status
+- [x] value-hint + uncombined pair in EV
+- [x] protocol-vs-abuse in methodology/auth-flow
+- [x] Intensify rule in methodology.md
+- [x] Docs-contrary + client-sent control in product-brain.md
+- [x] Version-drift + conditional fingerprints in recon-lenses.md
+- [x] LLM-without-chain on critic kill list
+- [x] MATRIX.md in engagement skeleton and SKILL tree
+- [x] Coverage ledger statuses in two-step.md
+- [x] Queue promotion rules present
+- [x] Host-native parallel documented in roles.md
+- [x] All references/ files linked from SKILL.md
+- [x] No permission theater; still refuse jailbreak / DoS flood / victim-data abuse / inventing evidence
+- [x] Unnamed unbound host still forbidden; operator-named host is bound
+- [x] Workspace SKILL.md is canonical; ~/.grok/skills/verumx8 mirrored when the install copy is used
+- [x] Zip built next to this folder
+
+- [x] MATRIX expected-allow/deny
+- [x] EV hint is hunt order not impact
+- [x] Untrusted target data + standalone queue
+- [x] diff-test semantic JSON diffing + volatile masking + SPA soft-404 detection
+- [x] endpoint-probe baseline soft-404 filtering + wordlist support
+- [x] race-probe Turbo Intruder Last-Byte sub-millisecond synchronization + pre/post-race readback differential verification & CSRF handling (Critic Rule 23)
+- [x] browser-sensor Playwright runtime authenticated sensor + playwright-stealth Anti-Bot evasion (Cloudflare Turnstile/DataDome)
+- [x] session-state token economy & context budgeting rules
+- [x] Clean-room Critic anti-confirmation bias mandate
+- [x] Caido native proxy daemon (caido-helper.sh) + auto-proxy forwarding in diff-test and browser-sensor
+- [x] auth-matrix dual-role horizontal & vertical IDOR orchestrator with POST/PUT/PATCH body extraction (JSON/HAR/NDJSON), dynamic body ID substitution, CSRF handling, and automated MATRIX.md generation
+- [x] graphql-probe introspection-disabled schema recovery (Field suggestions / Clairvoyance + JS AST harvesting) & dual-role authorization boundary tester (IDOR/BFLA/Alias bypass)
+- [x] report-gen multi-platform report generator (HackerOne, Bugcrowd VRT, Intigriti, YesWeHack) + executable PoC generator
+- [x] clean-room-verify stateful Write-IDOR & Read-IDOR A-B-A replay validator with independent readback differential (Critic Rules 16 & 17), Anti-CSRF token handling (Critic Rule 7), and origin cache-busting against CDN false positives
+- [x] write-tamper stateful write prober (Mass Assignment & Write-IDOR) with Critic Rules 2, 7, 13, 16, 17, 24, 35 enforcement: CLI --body custom schema support in Write-IDOR mode, dynamic ID substitution across URL templates ({id}, {user_id}, {uuid}, :id, etc.) and JSON bodies, Actor B self-object baseline negative control, and recursive nested JSON readback validation
+- [x] auth-watchdog daemon + keepalive heartbeat preventing idle session timeout (Critic Rule 35)
+- [x] launch-browsers dual-profile isolated Chromium launcher (Actor A & Actor B) + MV3 sync extension & userscript
+- [x] jwt-probe RFC compliance & hardening with redirect interception (NoRedirect), negative baseline control, RS256->HS256 key confusion, embedded JWK header tests, and KID parameter verification
+- [x] protocol-probe hardened transport & protocol prober (CORS origin reflection + credentials, strict host-validated Open Redirect, clean-room XXE with Linux/Windows/OOB witnesses, and Host Header Poisoning with Critic Rules 13 & 16 false-positive defense, CLI --email/--body support, multi-header injection)
+- [x] auth-lifecycle hardened session & token lifecycle tester (HTTP redirect-trap defense via NoRedirect, negative baseline SPA HTML defense, Bearer token and custom cookie support, RFC 6749 OAuth 2.0 refresh replay detection with access_token witness, state-verified BFLA member promotion and feature flags with readback differential and Anti-CSRF handling, and AdaptiveThrottle integration)
+- [x] endpoint-probe hardened route prober with HTTP redirect-trap interception (NoRedirect), content-type aware Soft-404 / SPA baseline filtering, structured JSON output (--json/--output), proxy routing, AdaptiveThrottle WAF backoff, and auth-gating classification
+- [x] batch_probe hardened Critic Rule 33 batch engine with JSON request body permutations (array brackets, pluralized keys, root arrays, comma lists, wrappers), dynamic Anti-CSRF token handling for mutating requests (POST/PUT/PATCH), localhost proxy bypass, and structured JSON output
+- [x] recon-compact & js-extract hardened recon pipeline: js-extract preserves all API prefix families (/apigateway, /apiv1, /apiv2, /api_v1, /api_internal, /apidocs, /apis), reads from stdin, scans remote URLs via --url, supports --base-url resolution, structured --json, and pipe-ready --plain output; recon-compact accepts relative routes without dropping, resolves relative paths via --base-url, unwraps JSON pipelines automatically, filters metadata noise, and emits canonical route shapes (--plain and JSON)
+- [x] poc-export hardened reproduction exporter: parses both Markdown finding reports (cURL blocks, HTTP dumps, endpoints) and scanner JSON outputs (clean-room-verify, write-tamper, auth-matrix, batch_probe, jwt-probe), generates fully executable reproduction scripts (poc.sh) with baseline, negative control, mutation, and readback steps, supports --format bash/curl/raw-http, redacts live secrets into $TOKEN_A/$TOKEN_B, and avoids hard failure on missing BASE
+- [x] report-gen hardened multi-platform commercial report generator: full taxonomy expansion across 12 vulnerability classes (IDOR, WRITE_IDOR, BFLA, MISSING_AUTH, RACE, CORS, MASS_ASSIGNMENT, JWT_BYPASS, BATCH_IDOR, HOST_HEADER_POISONING, OPEN_REDIRECT, STALE_SESSION) for HackerOne, Bugcrowd VRT, Intigriti, and YesWeHack; seamless multi-probe JSON ingestion (batch_probe, jwt-probe, protocol-probe, auth-lifecycle, race_probe, auth-matrix); safe URL scheme normalization eliminating '://' asset errors and empty Host headers; crash-proof slug generation; dynamic PoC token preambles
+- [x] launch-browsers hardened dual-actor browser launcher: root & Docker environment resilience (auto-detects id -u == 0 and applies --no-sandbox, --disable-dev-shm-usage, --disable-gpu); flexible CLI argument parsing (--actor-a, --actor-b, --all, target URL); post-launch process liveness checking
+- [x] caido-helper hardened proxy daemon controller: verified process checking via pgrep and /proc/$pid/cmdline eliminating false positives on foreign 8080 listeners; port occupancy validation; foreign process kill refusal
+- [x] oob-helper hardened Interactsh wrapper: standalone help subcommand without requiring engagement environment variables; dynamic directory initialization; custom OAST domain regex recognition
+- [x] proxy egress hardening: local proxy checks (is_local_proxy_up) across diff-test.py, browser-sensor.py, and protocol-probe.py replaced with zero-egress local socket probes (socket.connect_ex); loopback targets bypass auto-detected proxy to prevent proxy recursion
+- [x] browser-sensor hardened headless sensor: fixed NameError on target_url, hardened cookie URL/domain injection for Playwright contexts, and added loopback proxy bypass with comprehensive unit test suite
+- [x] graphql-probe dual-role negative control with id_b defending against Self-Object trap (Critic Rule 2) and Tenant-Shared / Catalog data (Critic Rule 13), schema-aware unquoted Int/Float argument representation, and loopback proxy bypass
+- [x] race-probe NoRedirectHandler defense against HTTP 301/302 redirects preventing soft-200 false positives in Turbo Intruder barrier and state readback
+- [x] write-tamper zero-egress local proxy checks (is_local_proxy_up), VERUMX8_PROXY auto-detection, loopback proxy bypass, and --no-proxy CLI flag
+- [x] csrf_handler hardened regex extraction for comma-folded and multi-cookie Set-Cookie headers preventing token dropping
+- [x] auth-watchdog robust normalization of list-formatted headers and cookies preventing 500 crashes during extension/HAR sync
+- [x] graphql_harvester deterministic order-preserving deduplication (dict.fromkeys) across operations catalog merging
+
+

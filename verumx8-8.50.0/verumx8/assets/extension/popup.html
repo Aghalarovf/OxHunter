@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VerumX8 Session Sync</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="header">
+    <div class="logo">⚡ VerumX8</div>
+    <div id="status-badge" class="badge badge-offline">Offline</div>
+  </div>
+
+  <div class="section role-section">
+    <label class="section-title">ACTIVE ACTOR ROLE</label>
+    <div class="role-selector">
+      <label class="role-card" id="card-actor-a">
+        <input type="radio" name="actorRole" value="a" checked>
+        <span class="role-name">Actor A (Alice)</span>
+        <span class="role-desc">Victim / Owner</span>
+      </label>
+      <label class="role-card" id="card-actor-b">
+        <input type="radio" name="actorRole" value="b">
+        <span class="role-name">Actor B (Bob)</span>
+        <span class="role-desc">Attacker / Cross-Tenant</span>
+      </label>
+    </div>
+  </div>
+
+  <div class="section">
+    <label class="section-title">CAPTURED CREDENTIALS</label>
+    <div class="info-row">
+      <span class="info-label">Domain:</span>
+      <span class="info-value" id="current-domain">Detecting...</span>
+    </div>
+    <div class="info-row">
+      <span class="info-label">Bearer:</span>
+      <span class="info-value" id="token-preview">None</span>
+    </div>
+    <div class="info-row">
+      <span class="info-label">Cookies:</span>
+      <span class="info-value" id="cookie-status">0 cookies</span>
+    </div>
+    <div class="info-row">
+      <span class="info-label">Last Sync:</span>
+      <span class="info-value" id="last-sync-time">Never</span>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="btn-sync" class="btn btn-primary">⚡ Sync Current Session</button>
+  </div>
+
+  <div class="footer">
+    <label class="toggle-container">
+      <input type="checkbox" id="chk-auto-sync" checked>
+      <span class="toggle-label">Auto-sync on page navigation & API calls</span>
+    </label>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

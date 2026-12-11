@@ -1,0 +1,62 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.env
+
+# Runtime Engagement Data & Exports
+engagements/*
+!engagements/.gitkeep
+*.zip
+*.har
+!verumx8-8.50.0/verumx8/tests/fixtures/*.har
+*.jsonl
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+dist/
+build/
+
+# Local SQLite test databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite*
+
+# Node.js / Next.js
+node_modules/
+.next/
+apps/web/.next/
+apps/web/out/
+apps/web/.vercel/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+*.tsbuildinfo
+
+# Logs
+*.log
+logs/
+
+# IDEs & OS
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
