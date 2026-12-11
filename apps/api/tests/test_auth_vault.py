@@ -249,3 +249,21 @@ def test_alembic_upgrade_head_fresh_and_existing_db(tmp_path: "Path") -> None:
     )
     assert proc2.returncode == 0, f"Alembic re-run failed: {proc2.stdout}\n{proc2.stderr}"
 
+
+def test_default_engagements_dir_handles_shallow_docker_and_monorepo_paths() -> None:
+    from pathlib import PurePosixPath
+    from core.config import _default_engagements_dir
+
+    # Shallow Docker layout (/app/core/config.py has only 3 parents -> parents[3] would IndexError)
+    docker_path = PurePosixPath("/app/core/config.py")
+    assert _default_engagements_dir(docker_path).replace("\\", "/") == "/app/engagements"  # type: ignore[arg-type]
+
+    # Ultra-shallow paths must never raise IndexError
+    assert _default_engagements_dir(PurePosixPath("/core/config.py")).replace("\\", "/") == "/engagements"  # type: ignore[arg-type]
+    assert _default_engagements_dir(PurePosixPath("/config.py")).replace("\\", "/") == "/engagements"  # type: ignore[arg-type]
+
+    # Local monorepo layout resolves to repo root / engagements
+    mono_path = PurePosixPath("/workspace/OxHunter/apps/api/core/config.py")
+    assert _default_engagements_dir(mono_path).replace("\\", "/") == "/workspace/OxHunter/engagements"  # type: ignore[arg-type]
+
+

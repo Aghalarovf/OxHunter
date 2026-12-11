@@ -3,10 +3,21 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_engagements_dir(config_file: Optional[Path] = None) -> str:
+    """Resolve default engagements directory safely in both monorepo and shallow Docker (/app) layouts."""
+    path = (config_file if config_file is not None else Path(__file__).resolve())
+    parents = path.parents
+    if len(parents) >= 4 and parents[1].name == "api" and parents[2].name == "apps":
+        return str(parents[3] / "engagements")
+    if len(parents) >= 2:
+        return str(parents[1] / "engagements")
+    return str(path.parent / "engagements")
 
 
 class Settings(BaseSettings):
@@ -62,7 +73,7 @@ class Settings(BaseSettings):
 
     # Integrations & Paths
     engagements_dir: str = Field(
-        default=str(Path(__file__).resolve().parents[3] / "engagements"),
+        default_factory=_default_engagements_dir,
         alias="ENGAGEMENTS_DIR",
     )
     safety_proxy_url: str = Field(
