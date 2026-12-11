@@ -45,6 +45,7 @@ RUN apt-get update && \
         curl \
         git \
         jq \
+        libatomic1 \
         tini && \
     rm -rf /var/lib/apt/lists/*
 
@@ -58,6 +59,7 @@ RUN pip install --no-cache-dir \
         beautifulsoup4 \
         lxml \
         pyyaml && \
+    apt-get update && \
     python3 -m playwright install --with-deps chromium && \
     rm -rf /var/lib/apt/lists/*
 
