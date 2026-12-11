@@ -59,14 +59,183 @@ DOM_SINK_PATTERNS = (
     "outerHTML",
     "document.write",
     "insertAdjacentHTML",
+    "dangerouslySetInnerHTML",
     "eval(",
+    "new Function",
     "setTimeout(",
     "location.search",
     "location.hash",
+    "location.href",
+    "location.assign",
     "postMessage",
     "deparam",
+    "ng-app",
+    "XMLHttpRequest",
+    "DOMParser",
     "jQuery.globalEval",
 )
+
+SCRIPT_SRC_RE = re.compile(r"""<script[^>]+src\s*=\s*["']([^"']+)["']""", re.IGNORECASE)
+FORM_BLOCK_RE = re.compile(r"<form\b[^>]*>.*?</form>", re.IGNORECASE | re.DOTALL)
+SCRIPT_TAG_RE = re.compile(r"<script\b[^>]*>.*?</script>", re.IGNORECASE | re.DOTALL)
+CONTENT_TYPE_HINT_RE = re.compile(
+    r"""(application/xml|text/xml|application/json|application/x-www-form-urlencoded|multipart/form-data)""",
+    re.IGNORECASE,
+)
+CUSTOM_HEADER_HINT_RE = re.compile(
+    r"""['"](X-[A-Za-z0-9-]{2,40}|Authorization|Content-Type)['"]""",
+    re.IGNORECASE,
+)
+
+
+def detect_vulnerable_js_libraries(
+    script_urls: List[str],
+    body: str = "",
+) -> List[Dict[str, str]]:
+    """Deterministically flag known legacy/EOL client-side JS dependencies observed in script URLs or HTML."""
+    candidates = list(script_urls or [])
+    if body:
+        candidates.extend(SCRIPT_SRC_RE.findall(body[:120000]))
+
+    findings: List[Dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(lib: str, ver: str, advisory: str, cwe: str, src: str) -> None:
+        key = (lib.lower(), ver.lower())
+        if key in seen:
+            return
+        seen.add(key)
+        findings.append(
+            {
+                "library": lib,
+                "version": ver,
+                "advisory": advisory,
+                "cwe_id": cwe,
+                "script_url": src[:240],
+            }
+        )
+
+    for raw in candidates:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        m_ng = re.search(r"angular(?:js)?[._/-]+(1[._-]\d+[._-]\d+)", low)
+        if m_ng:
+            ver = m_ng.group(1).replace("_", ".").replace("-", ".")
+            _add(
+                "AngularJS",
+                ver,
+                "End-of-life AngularJS 1.x dependency detected (legacy template-injection & XSS risk surface).",
+                "CWE-1104",
+                s,
+            )
+        m_jq = re.search(r"jquery[._/-]+((?:1|2)[._-]\d+[._-]\d+|3[._-][0-4][._-]\d+)", low)
+        if m_jq:
+            ver = m_jq.group(1).replace("_", ".").replace("-", ".")
+            _add(
+                "jQuery",
+                ver,
+                "Outdated jQuery <3.5.0 dependency detected (known HTML-prefilter XSS CVEs).",
+                "CWE-1104",
+                s,
+            )
+        m_lo = re.search(r"lodash[._/-]+(3[._-]\d+[._-]\d+|4[._-](?:[0-9]|1[0-6])[._-]\d+|4[._-]17[._-](?:[0-9]|1\d|20))", low)
+        if m_lo:
+            ver = m_lo.group(1).replace("_", ".").replace("-", ".")
+            _add(
+                "Lodash",
+                ver,
+                "Outdated Lodash <4.17.21 dependency detected (prototype pollution advisory).",
+                "CWE-1104",
+                s,
+            )
+        if "deparam" in low:
+            _add(
+                "deparam.js",
+                "legacy",
+                "Legacy query-string deparam parser detected (review for client-side prototype pollution).",
+                "CWE-1321",
+                s,
+            )
+        if "react.development.js" in low or "react-dom.development.js" in low:
+            _add(
+                "React (development build)",
+                "development",
+                "Non-production React development bundle exposed on target.",
+                "CWE-489",
+                s,
+            )
+    return findings
+
+
+def extract_js_client_intelligence(js_body: str, script_url: str = "") -> Dict[str, Any]:
+    """Extract API routes, Content-Type expectations (e.g. XML/JSON), headers, and DOM sinks from a JS file."""
+    sample = (js_body or "")[:80000]
+    routes = sorted(set(JS_ROUTE_RE.findall(sample)))[:30]
+    content_types = sorted({m.lower() for m in CONTENT_TYPE_HINT_RE.findall(sample)})
+    sinks = [sink for sink in DOM_SINK_PATTERNS if sink in sample]
+    headers = sorted({m for m in CUSTOM_HEADER_HINT_RE.findall(sample)})[:15]
+    xml_hint = (
+        any("xml" in ct for ct in content_types)
+        or "<?xml" in sample.lower()
+        or "stockcheck" in sample.lower()
+        or "xml" in (script_url or "").lower()
+    )
+    return {
+        "script_url": script_url[:240],
+        "api_routes": routes,
+        "content_types": content_types,
+        "custom_headers": headers,
+        "dom_sinks": sinks,
+        "uses_xml_payload": xml_hint,
+    }
+
+
+def extract_smart_body_excerpt(raw_output: str, max_chars: int = 4500) -> str:
+    """Build a compact, security-rich HTTP excerpt preserving headers, forms, scripts, and diagnostic lines."""
+    if not raw_output:
+        return ""
+    if len(raw_output) <= max_chars:
+        return raw_output
+
+    text = raw_output.replace("\r\n", "\n")
+    parts = text.split("\n\n", 1)
+    head_block = parts[0][:1200]
+    body = parts[1] if len(parts) == 2 else text
+
+    sections: List[str] = [head_block]
+
+    forms = FORM_BLOCK_RE.findall(body[:120000])
+    if forms:
+        compact_forms = [re.sub(r"\s+", " ", f).strip()[:500] for f in forms[:8]]
+        sections.append("--- EXTRACTED FORMS ---\n" + "\n".join(compact_forms))
+
+    scripts = SCRIPT_TAG_RE.findall(body[:120000])
+    if scripts:
+        compact_scripts = [re.sub(r"\s+", " ", s).strip()[:320] for s in scripts[:10]]
+        sections.append("--- EXTRACTED SCRIPTS ---\n" + "\n".join(compact_scripts))
+
+    diag_lines: List[str] = []
+    for line in body[:120000].splitlines():
+        low = line.lower()
+        if any(
+            kw in low
+            for kw in ("xml", "sql", "syntax", "error", "exception", "ng-app", "csrf", "jwks", "oauth", "token", "search")
+        ):
+            cleaned = line.strip()
+            if cleaned and len(cleaned) <= 260:
+                diag_lines.append(cleaned)
+                if len(diag_lines) >= 12:
+                    break
+    if diag_lines:
+        sections.append("--- KEY BODY LINES ---\n" + "\n".join(diag_lines))
+
+    assembled = "\n\n".join(sections)
+    remaining = max_chars - len(assembled) - 40
+    if remaining > 300:
+        assembled += "\n\n--- BODY PREVIEW ---\n" + body[:remaining]
+    return assembled[:max_chars]
 
 REQUIRED_SECURITY_HEADERS = (
     "content-security-policy",
@@ -364,13 +533,24 @@ def update_surface_memory(
     endpoint: str,
     profile: Optional[Dict[str, Any]] = None,
     dom_snapshot: Optional[Dict[str, Any]] = None,
+    js_intel: Optional[Dict[str, Any]] = None,
+    vulnerable_libs: Optional[List[Dict[str, str]]] = None,
+    well_known: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Atomically persist structured parameter, form, header, and JS route intelligence to surface_memory.json."""
+    """Atomically persist structured parameter, form, header, JS schema, library, and metadata intelligence to surface_memory.json."""
     if not workspace_path:
         return {}
     mem_path = Path(workspace_path) / "surface_memory.json"
     mem_path.parent.mkdir(parents=True, exist_ok=True)
-    data: Dict[str, Any] = {"endpoints": {}, "dom_snapshots": [], "all_js_routes": [], "all_params": []}
+    data: Dict[str, Any] = {
+        "endpoints": {},
+        "dom_snapshots": [],
+        "all_js_routes": [],
+        "all_params": [],
+        "js_intelligence": {},
+        "vulnerable_libraries": [],
+        "well_known_metadata": {},
+    }
     if mem_path.exists():
         try:
             loaded = json.loads(mem_path.read_text(encoding="utf-8"))
@@ -396,7 +576,7 @@ def update_surface_memory(
             act = str(f.get("action") or "").strip()
             if act.startswith("/"):
                 routes.add(act)
-        data["all_js_routes"] = sorted(routes)[:120]
+        data["all_js_routes"] = sorted(routes)[:150]
 
     if dom_snapshot is not None and dom_snapshot.get("ok"):
         snaps = list(data.get("dom_snapshots") or [])
@@ -406,6 +586,8 @@ def update_surface_memory(
                 "status_code": dom_snapshot.get("status_code"),
                 "title": dom_snapshot.get("title"),
                 "forms": dom_snapshot.get("forms", [])[:15],
+                "script_urls": dom_snapshot.get("script_urls", [])[:30],
+                "framework_signals": dom_snapshot.get("framework_signals", [])[:15],
                 "xhr_and_fetch": dom_snapshot.get("xhr_and_fetch", [])[:25],
                 "security_headers": dom_snapshot.get("security_headers", {}),
                 "cookies_meta": dom_snapshot.get("cookies_meta", [])[:20],
@@ -419,7 +601,37 @@ def update_surface_memory(
             act = str(f.get("action") or "").strip()
             if act.startswith("/"):
                 routes.add(act)
-        data["all_js_routes"] = sorted(routes)[:120]
+        for s_url in dom_snapshot.get("script_urls") or []:
+            sp = urlparse(str(s_url))
+            if sp.path:
+                routes.add(sp.path)
+        data["all_js_routes"] = sorted(routes)[:150]
+        auto_libs = detect_vulnerable_js_libraries(dom_snapshot.get("script_urls") or [])
+        if auto_libs:
+            vulnerable_libs = list(vulnerable_libs or []) + auto_libs
+
+    if js_intel and js_intel.get("script_url"):
+        js_map = dict(data.get("js_intelligence") or {})
+        js_map[str(js_intel["script_url"])] = js_intel
+        data["js_intelligence"] = js_map
+        routes = set(data.get("all_js_routes") or [])
+        routes.update(js_intel.get("api_routes") or [])
+        data["all_js_routes"] = sorted(routes)[:150]
+
+    if vulnerable_libs:
+        existing_libs = list(data.get("vulnerable_libraries") or [])
+        seen_k = {(str(x.get("library", "")).lower(), str(x.get("version", "")).lower()) for x in existing_libs}
+        for lib in vulnerable_libs:
+            k = (str(lib.get("library", "")).lower(), str(lib.get("version", "")).lower())
+            if k not in seen_k:
+                seen_k.add(k)
+                existing_libs.append(lib)
+        data["vulnerable_libraries"] = existing_libs[:30]
+
+    if well_known:
+        wk = dict(data.get("well_known_metadata") or {})
+        wk.update(well_known)
+        data["well_known_metadata"] = wk
 
     fd, tmp_name = tempfile.mkstemp(prefix=".surface_mem.", suffix=".tmp", dir=str(mem_path.parent))
     try:
@@ -460,7 +672,10 @@ def load_compact_surface_memory(workspace_path: str) -> Dict[str, Any]:
         }
     return {
         "all_discovered_params": (data.get("all_params") or [])[:60],
-        "all_js_and_spa_routes": (data.get("all_js_routes") or [])[:50],
+        "all_js_and_spa_routes": (data.get("all_js_routes") or [])[:60],
+        "vulnerable_libraries": (data.get("vulnerable_libraries") or [])[:15],
+        "js_intelligence": dict(list((data.get("js_intelligence") or {}).items())[:12]),
+        "well_known_metadata": data.get("well_known_metadata") or {},
         "dom_snapshots": (data.get("dom_snapshots") or [])[-3:],
         "endpoint_profiles": compact_eps,
     }

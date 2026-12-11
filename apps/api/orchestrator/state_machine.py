@@ -43,7 +43,10 @@ from orchestrator.events import EventBus, event_bus
 from orchestrator.surface_intelligence import (
     compare_actor_authorization,
     compute_differential_verdict,
+    detect_vulnerable_js_libraries,
     extract_http_surface_profile,
+    extract_js_client_intelligence,
+    extract_smart_body_excerpt,
     load_compact_surface_memory,
     load_scan_depth_config,
     update_surface_memory,
@@ -1428,6 +1431,91 @@ class TwoStepOrchestrator:
                 except Exception as exc:
                     await self._log_recovered_error(runtime, "recon", "recon.dom_inspector", exc)
 
+            # 7. Passive Well-Known & Metadata Discovery (/robots.txt, /.well-known/jwks.json, /.well-known/openid-configuration)
+            try:
+                base_origin = f"{urlparse(primary_url).scheme}://{urlparse(primary_url).netloc}"
+                well_known_found: Dict[str, Any] = {}
+                for meta_path in ("/robots.txt", "/.well-known/jwks.json", "/.well-known/openid-configuration"):
+                    meta_url = f"{base_origin}{meta_path}"
+                    m_res = await self._run_sandbox_tool(
+                        runtime,
+                        engagement_slug,
+                        "recon",
+                        ["curl", "-i", "-sS", "-m", "10", meta_url],
+                        timeout_seconds=20,
+                    )
+                    m_raw = str(m_res.get("stdout", ""))
+                    m_prof = extract_http_surface_profile(m_raw, meta_url)
+                    if m_prof.get("status_code") == 200 and not m_prof.get("soft_404_detected"):
+                        discovered.append({"method": "GET", "path": meta_path, "source": "well-known-recon"})
+                        body_part = m_raw.replace("\r\n", "\n").split("\n\n", 1)[-1]
+                        if meta_path == "/robots.txt":
+                            rob_routes: List[str] = []
+                            for line in body_part.splitlines():
+                                m_rob = re.match(r"^\s*(?:Disallow|Allow)\s*:\s*(/\S*)", line, re.IGNORECASE)
+                                if m_rob:
+                                    rpath = m_rob.group(1).strip()
+                                    if rpath and rpath != "/":
+                                        rob_routes.append(rpath)
+                                        discovered.append({"method": "GET", "path": rpath, "source": "robots.txt"})
+                            well_known_found[meta_path] = {"status": 200, "routes": rob_routes[:30]}
+                        else:
+                            well_known_found[meta_path] = {
+                                "status": 200,
+                                "content_type": m_prof.get("content_type", ""),
+                                "json_keys": m_prof.get("json_keys", [])[:20],
+                                "body_preview": body_part[:600],
+                            }
+                if well_known_found:
+                    update_surface_memory(workspace_path, primary_url, well_known=well_known_found)
+            except _FATAL_PIPELINE_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                await self._log_recovered_error(runtime, "recon", "recon.well_known", exc)
+
+            # 8. Passive Client-Side JS Dependency & Request-Schema Inspector
+            try:
+                base_origin = f"{urlparse(primary_url).scheme}://{urlparse(primary_url).netloc}"
+                js_candidates: List[str] = []
+                seen_js: Set[str] = set()
+                mem_now = load_compact_surface_memory(workspace_path)
+                for p_item in [ep.get("path", "") for ep in discovered] + list(mem_now.get("all_js_and_spa_routes") or []):
+                    ps = str(p_item or "").strip()
+                    p_low = urlparse(ps).path.lower()
+                    if p_low.endswith(".js") and ps not in seen_js:
+                        seen_js.add(ps)
+                        js_candidates.append(ps)
+
+                # Flag any vulnerable/EOL client-side JS library names immediately
+                all_js_libs = detect_vulnerable_js_libraries(js_candidates)
+                if all_js_libs:
+                    update_surface_memory(workspace_path, primary_url, vulnerable_libs=all_js_libs)
+
+                # Prioritize app-specific scripts (stock, xml, search, subscribe, oauth, deparam, logger, auth)
+                priority_kws = ("xml", "stock", "subscribe", "search", "deparam", "oauth", "auth", "logger", "cart", "api", "admin")
+                js_candidates.sort(
+                    key=lambda u: (0 if any(k in u.lower() for k in priority_kws) else 1, len(u))
+                )
+                for js_path in js_candidates[:8]:
+                    js_url = js_path if js_path.startswith(("http://", "https://")) else f"{base_origin}/{js_path.lstrip('/')}"
+                    j_res = await self._run_sandbox_tool(
+                        runtime,
+                        engagement_slug,
+                        "recon",
+                        ["curl", "-sS", "-m", "10", js_url],
+                        timeout_seconds=20,
+                    )
+                    j_body = str(j_res.get("stdout", ""))
+                    if j_body.strip():
+                        intel = extract_js_client_intelligence(j_body, js_path)
+                        update_surface_memory(workspace_path, primary_url, js_intel=intel)
+                        for api_rt in intel.get("api_routes") or []:
+                            discovered.append({"method": "GET", "path": str(api_rt), "source": f"js:{Path(urlparse(js_path).path).name}"})
+            except _FATAL_PIPELINE_EXCEPTIONS:
+                raise
+            except Exception as exc:
+                await self._log_recovered_error(runtime, "recon", "recon.js_intelligence", exc)
+
         # Sync real discovered surface into workspace & DB
         from integrations.verumx_sync import verumx_syncer
 
@@ -1511,23 +1599,27 @@ class TwoStepOrchestrator:
         if path_only.startswith(("/resources/", "/static/", "/assets/")) and not path_only.endswith(".js"):
             return None
 
-        # Client-side JS: only keep security-relevant JS files (DOM sinks, auth, search, params, api)
+        # Client-side JS: keep security-relevant app & legacy library JS files
         if path_only.endswith(".js"):
             js_interesting = any(
                 kw in path_only
-                for kw in ("search", "param", "auth", "login", "admin", "api", "token", "cart", "checkout", "user", "config", "logger")
+                for kw in (
+                    "search", "param", "deparam", "auth", "login", "oauth", "jwt", "admin",
+                    "api", "token", "cart", "checkout", "user", "config", "logger",
+                    "stock", "xml", "subscribe", "angular", "redirect", "order", "refund", "session",
+                )
             )
             if not js_interesting:
                 return None
-            return (35, "client-js-audit")
+            return (45, "client-js-audit")
 
         score = 40
         if query:
             score += 80
-        if any(kw in full_low for kw in ("search", "query", "q=", "product", "item", "id=", "category", "comment", "post", "blog")):
+        if any(kw in full_low for kw in ("search", "query", "q=", "product", "item", "id=", "category", "comment", "post", "blog", "subscribe")):
             return (score + 55, "input-validation")
-        if any(kw in full_low for kw in ("login", "signin", "signup", "register", "auth", "oauth", "account", "password", "reset", "session")):
-            return (score + 60, "auth-session")
+        if any(kw in full_low for kw in ("login", "signin", "signup", "register", "auth", "oauth", "jwks", ".well-known", "account", "password", "reset", "session")):
+            return (score + 65, "auth-session")
         if "graphql" in full_low:
             return (score + 65, "gql-field")
         if any(kw in full_low for kw in ("redirect", "next=", "url=", "return", "callback", "stock", "fetch", "proxy", "webhook")):
@@ -1619,7 +1711,7 @@ class TwoStepOrchestrator:
             seen_signatures.add(sig)
             score, kind = scored
             if kind == "client-js-audit":
-                if js_kept >= 2:
+                if js_kept >= 4:
                     continue
                 js_kept += 1
             ranked.append((score, path, kind))
@@ -1781,18 +1873,20 @@ class TwoStepOrchestrator:
                     await self._check_control(runtime, step_delay)
                     is_final_turn = turn == max_turns
                     try:
+                        compact_mem = load_compact_surface_memory(workspace_path)
                         step_res = await self._invoke_stage_llm(
                             runtime,
                             "wave_hunter",
                             (
                                 "You are a senior autonomous security assessor (VerumX8 Step 1 Wave Hunter) running inside "
-                                "an isolated Docker container (verumx-runner) with bash, curl, python3, and recon tools.\n"
+                                "an isolated Docker container (verumx-runner) with bash, curl, python3, Playwright dom_inspector.py, and recon tools.\n"
                                 "Work methodically like an experienced pentester on an authorized target:\n"
                                 "- Turn 1: Inspect the endpoint baseline (HTTP status, security headers, cookies, HTML forms, "
-                                "query/body parameters, linked API endpoints, or JS sink patterns).\n"
+                                "query/body parameters, linked API endpoints, or JS sink patterns). Check js_intelligence and "
+                                "vulnerable_libraries in context — if a JS script shows an endpoint expects XML/JSON or loads a legacy library, test accordingly.\n"
                                 "- Subsequent turns: Based ONLY on what you observed in prior turns, run targeted, bounded "
                                 "verification checks for the assigned audit category (input reflection/validation, parameter "
-                                "handling, auth/session controls, access control, CORS/header misconfigurations, or DOM sinks).\n"
+                                "handling, XML/JSON parsing, auth/session controls, access control, CORS/header misconfigurations, or DOM sinks via /opt/sandbox/dom_inspector.py).\n"
                                 "- PIVOT RULE: If a parameter is strictly type-validated (e.g. rejects non-integers with 400 Invalid), "
                                 "do NOT waste remaining turns retrying the same parameter — immediately pivot to secondary forms/POST actions "
                                 "(e.g. XML/JSON endpoints discovered on the page), headers/cookies, or conclude early.\n"
@@ -1816,6 +1910,9 @@ class TwoStepOrchestrator:
                                     "available_tools": tools,
                                     "oob_interactsh_available": bool(tools.get("interactsh_client")),
                                     "dom_inspector_script": "/opt/sandbox/dom_inspector.py",
+                                    "js_intelligence": compact_mem.get("js_intelligence") or {},
+                                    "vulnerable_libraries": compact_mem.get("vulnerable_libraries") or [],
+                                    "well_known_metadata": compact_mem.get("well_known_metadata") or {},
                                     "dual_actor_diff": dual_actor_diff,
                                     "active_objective": runtime.active_objective,
                                     "prior_turns": turn_history[-3:],
@@ -1862,7 +1959,13 @@ class TwoStepOrchestrator:
                             last_tool_out = tool_out
                             raw_stdout = str(tool_out.get("stdout", ""))
                             cur_profile = extract_http_surface_profile(raw_stdout, full_endpoint)
-                            update_surface_memory(workspace_path, full_endpoint, profile=cur_profile)
+                            html_libs = detect_vulnerable_js_libraries([], raw_stdout)
+                            update_surface_memory(
+                                workspace_path,
+                                full_endpoint,
+                                profile=cur_profile,
+                                vulnerable_libs=html_libs or None,
+                            )
                             diff_verdict: Optional[Dict[str, Any]] = None
                             if baseline_profile is None and cur_profile.get("status_code"):
                                 baseline_profile = cur_profile
@@ -1879,7 +1982,7 @@ class TwoStepOrchestrator:
                                     "blocked": tool_out.get("blocked", False),
                                     "surface_profile": public_prof,
                                     "baseline_diff": diff_verdict,
-                                    "stdout": raw_stdout[:3000],
+                                    "stdout": extract_smart_body_excerpt(raw_stdout, max_chars=4500),
                                     "stderr": str(tool_out.get("stderr", ""))[:800],
                                 }
                             )
@@ -2240,7 +2343,7 @@ class TwoStepOrchestrator:
                         "rationale": str(parsed.get("rationale") or "")[:300],
                         "command": tool_argv,
                         "exit_code": tool_out.get("exit_code"),
-                        "stdout": str(tool_out.get("stdout", ""))[:3500],
+                        "stdout": extract_smart_body_excerpt(str(tool_out.get("stdout", "")), max_chars=4500),
                         "stderr": str(tool_out.get("stderr", ""))[:800],
                     }
                 )
@@ -2305,7 +2408,9 @@ class TwoStepOrchestrator:
                     (
                         "Independent Step 2 Replay Validator. Respond ONLY in JSON: "
                         '{"replay_argv": ["..."], "expected_signal": "..."} '
-                        "to independently verify the observation via verumx-runner."
+                        "to independently verify the observation via verumx-runner. "
+                        "Use curl for HTTP/API/metadata checks, or ['python3', '/opt/sandbox/dom_inspector.py', '--url', '<url>'] "
+                        "for client-side DOM, JS library, or browser-rendered observations."
                     ),
                     json.dumps(
                         {
@@ -2313,6 +2418,7 @@ class TwoStepOrchestrator:
                             "http_method": item["http_method"],
                             "vulnerability_class": cand.get("vulnerability_class", ""),
                             "hunt_observation_id": item["hunt_observation_id"],
+                            "dom_inspector_available": bool(tools.get("dom_inspector") or tools.get("playwright")),
                         }
                     ),
                     stage_configs,
@@ -2349,7 +2455,7 @@ class TwoStepOrchestrator:
                             "command": replay_argv,
                             "exit_code": replay_out.get("exit_code"),
                             "blocked": replay_out.get("blocked", False),
-                            "stdout": str(replay_out.get("stdout", ""))[:4000],
+                            "stdout": extract_smart_body_excerpt(str(replay_out.get("stdout", "")), max_chars=4500),
                             "stderr": str(replay_out.get("stderr", ""))[:1000],
                         }
                     ),

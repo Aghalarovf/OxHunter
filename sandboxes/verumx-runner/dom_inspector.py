@@ -55,6 +55,8 @@ def inspect_url(
     title = ""
     forms: List[Dict[str, Any]] = []
     same_origin_routes: List[str] = []
+    script_urls: List[str] = []
+    framework_signals: List[str] = []
     cookies_meta: List[Dict[str, Any]] = []
     saved_screenshot = ""
     screenshot_bytes = 0
@@ -157,11 +159,27 @@ def inspect_url(
                                 .map(a => a.getAttribute('href') || '')
                                 .filter(Boolean)
                                 .slice(0, 120);
-                            return { forms, hrefs };
+                            const scripts = Array.from(document.querySelectorAll('script[src]'))
+                                .map(s => s.getAttribute('src') || '')
+                                .filter(Boolean)
+                                .slice(0, 60);
+                            const signals = [];
+                            if (document.querySelector('[ng-app], [data-ng-app]')) signals.push('angularjs-ng-app');
+                            if (typeof window.angular !== 'undefined') signals.push('window.angular');
+                            if (typeof window.React !== 'undefined') signals.push('window.React');
+                            if (typeof window.jQuery !== 'undefined') signals.push('window.jQuery');
+                            return { forms, hrefs, scripts, signals };
                         }"""
                     )
                     if isinstance(dom_data, dict):
                         forms = dom_data.get("forms") or []
+                        framework_signals = [str(s) for s in (dom_data.get("signals") or [])][:20]
+                        seen_scripts = set()
+                        for raw_src in dom_data.get("scripts") or []:
+                            abs_s = urljoin(final_url, str(raw_src))
+                            if abs_s not in seen_scripts:
+                                seen_scripts.add(abs_s)
+                                script_urls.append(abs_s)
                         seen_routes = set()
                         for raw_href in dom_data.get("hrefs") or []:
                             abs_u = urljoin(final_url, str(raw_href))
@@ -232,6 +250,8 @@ def inspect_url(
         "title": title,
         "forms": forms[:20],
         "same_origin_routes": same_origin_routes[:80],
+        "script_urls": script_urls[:60],
+        "framework_signals": framework_signals,
         "xhr_and_fetch": xhr_and_fetch[:30],
         "security_headers": security_headers,
         "cookies_meta": cookies_meta,

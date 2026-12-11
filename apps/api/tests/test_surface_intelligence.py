@@ -142,3 +142,46 @@ def test_canonical_route_signature_deduplicates_parameterized_urls() -> None:
     assert sig("/api/users/123/orders/99") == sig("/api/users/456/orders/12")
     assert sig("/catalog/product?productId=14") != sig("/catalog/product/stock")
     assert sig("/catalog/product?productId=14") != sig("/blog?search=test")
+
+
+def test_vulnerable_js_library_and_js_schema_and_smart_excerpt() -> None:
+    from orchestrator.surface_intelligence import (
+        detect_vulnerable_js_libraries,
+        extract_js_client_intelligence,
+        extract_smart_body_excerpt,
+    )
+
+    libs = detect_vulnerable_js_libraries(
+        [
+            "/resources/js/angular_1-7-7.js",
+            "/resources/js/deparam.js",
+            "/resources/js/react.development.js",
+        ]
+    )
+    lib_names = {x["library"] for x in libs}
+    assert "AngularJS" in lib_names
+    assert "deparam.js" in lib_names
+    assert "React (development build)" in lib_names
+
+    js_sample = """
+    fetch('/catalog/product/stock', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/xml' },
+      body: '<?xml version="1.0"?><stockCheck><productId>1</productId></stockCheck>'
+    });
+    document.getElementById('out').innerHTML = location.search;
+    """
+    intel = extract_js_client_intelligence(js_sample, "/resources/js/xmlStockCheckPayload.js")
+    assert "/catalog/product/stock" in intel["api_routes"]
+    assert "application/xml" in intel["content_types"]
+    assert intel["uses_xml_payload"] is True
+    assert "innerHTML" in intel["dom_sinks"]
+
+    big_html = (
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n"
+        + ("<!-- padding -->\n" * 400)
+        + '<form method="POST" action="/catalog/product/stock"><input name="storeId" value="1"></form>'
+    )
+    excerpt = extract_smart_body_excerpt(big_html, max_chars=2500)
+    assert "/catalog/product/stock" in excerpt
+    assert "EXTRACTED FORMS" in excerpt
