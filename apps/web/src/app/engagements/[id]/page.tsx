@@ -552,8 +552,9 @@ export default function LiveMissionControlPage({
                 {t("mission.waveHuntersEmpty")}
               </div>
             ) : (
-              waves.map((w) => (
-                <div key={w.id} className="p-4 rounded-xl tactical-card space-y-3">
+              <div className="max-h-[620px] overflow-y-auto pr-1.5 space-y-3">
+                {waves.map((w) => (
+                  <div key={w.id} className="p-4 rounded-xl tactical-card space-y-3">
                   <div className="flex items-start justify-between gap-2">
                     <div>
                       <div className="font-display text-sm font-semibold text-white">{w.name}</div>
@@ -590,7 +591,8 @@ export default function LiveMissionControlPage({
                     </div>
                   </div>
                 </div>
-              ))
+              ))}
+              </div>
             )}
           </div>
 
